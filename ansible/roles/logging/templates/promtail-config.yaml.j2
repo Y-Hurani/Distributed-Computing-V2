@@ -1,0 +1,56 @@
+server:
+  http_listen_port: 3101
+  grpc_listen_port: 0
+
+clients:
+  - url: http://{{ hostvars[groups['host'][0]]['ip'][0] }}:{{ loki_port }}/loki/api/v1/push
+
+positions:
+  filename: /tmp/positions.yaml
+
+scrape_configs:
+  - job_name: journal
+    journal:
+      labels:
+        job: systemd-journal
+        hostname: "{% if inventory_hostname in groups['host'] %}host{% else %}worker-{{ groups['workers'].index(inventory_hostname) + 1 }}{% endif %}"
+    relabel_configs:
+      - source_labels: ['__journal__systemd_unit']
+        target_label: 'unit'
+
+  - job_name: spark
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: spark
+          hostname: "{% if inventory_hostname in groups['host'] %}host{% else %}worker-{{ groups['workers'].index(inventory_hostname) + 1 }}{% endif %}"
+          __path__: /mnt/beegfs/spark-logs/*.out
+
+  - job_name: pipeline
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: pipeline
+          hostname: host
+          __path__: /var/log/pipeline/*.log
+{% if inventory_hostname in groups['host'] %}
+  - job_name: flask
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: flask
+          hostname: host
+          __path__: /var/log/flask/*.log
+
+  - job_name: mysql
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: mysql
+          hostname: host
+          __path__: /var/log/mysql/mysqld.log
+{% endif %}

@@ -1,0 +1,44 @@
+---
+- name: Deploy HDFS to MySQL import script
+  copy:
+    src: import_hdfs_to_mysql.py
+    dest: /opt/pipeline/import_hdfs_to_mysql.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+
+- name: Create HDFS to MySQL import systemd service
+  copy:
+    dest: /etc/systemd/system/hdfs-mysql-import.service
+    content: |
+      [Unit]
+      Description=HDFS to MySQL Import Service
+      After=network.target mysqld.service hadoop-namenode.service
+      Requires=hadoop-namenode.service mysqld.service
+
+      [Service]
+      Type=simple
+      User=almalinux
+      WorkingDirectory=/opt/pipeline
+      ExecStart=/usr/bin/python3 /opt/pipeline/import_hdfs_to_mysql.py --continuous --interval 3600
+      Restart=always
+      RestartSec=10
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: '0644'
+  notify: systemd daemon reload
+
+- name: Enable and start HDFS import service
+  systemd:
+    name: hdfs-mysql-import
+    enabled: yes
+    state: started
+
+- name: Wait for import service to be ready
+  wait_for:
+    timeout: 10
+  changed_when: false
+

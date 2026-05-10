@@ -1,0 +1,61 @@
+---
+- name: Install Node Exporter via DNF (workers)
+  dnf:
+    name: golang-github-prometheus-node-exporter
+    state: present
+  become: yes
+  ignore_errors: yes
+  register: node_exporter_dnf_worker
+
+- name: Download Node Exporter from GitHub (fallback)
+  get_url:
+    url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+    dest: /tmp/node_exporter.tar.gz
+    mode: '0644'
+  become: yes
+  when: node_exporter_dnf_worker is failed
+
+- name: Extract Node Exporter (fallback)
+  unarchive:
+    src: /tmp/node_exporter.tar.gz
+    dest: /tmp/
+    remote_src: yes
+  become: yes
+  when: node_exporter_dnf_worker is failed
+
+- name: Install Node Exporter binary (fallback)
+  copy:
+    src: /tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter
+    dest: /usr/local/bin/node_exporter
+    mode: '0755'
+    remote_src: yes
+  become: yes
+  when: node_exporter_dnf_worker is failed
+
+- name: Create Node Exporter systemd service (fallback)
+  copy:
+    dest: /etc/systemd/system/prometheus-node-exporter.service
+    content: |
+      [Unit]
+      Description=Prometheus Node Exporter
+      After=network.target
+
+      [Service]
+      Type=simple
+      User=nobody
+      ExecStart=/usr/local/bin/node_exporter --web.listen-address=:{{ node_exporter_port }}
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: '0644'
+  become: yes
+  when: node_exporter_dnf_worker is failed
+
+- name: Enable and start Node Exporter (workers)
+  systemd:
+    name: prometheus-node-exporter
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  become: yes

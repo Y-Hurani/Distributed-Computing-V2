@@ -1,0 +1,8 @@
+---
+python_packages:
+  - numpy
+  - scipy
+  - scikit-image
+  - opencv-python-headless
+  - Pillow
+  - mysql-connector-python

@@ -1,0 +1,16 @@
+---
+- name: Install Spark (host and workers)
+  include_tasks: spark_install.yml
+
+- name: Configure Spark
+  include_tasks: spark_config.yml
+
+- name: Configure Spark systemd services
+  include_tasks: spark_service.yml
+
+- name: Open firewall ports
+  include_tasks: firewall.yml
+
+- name: Deploy PySpark job (host only)
+  include_tasks: pyspark_job.yml
+  when: inventory_hostname in groups['host']

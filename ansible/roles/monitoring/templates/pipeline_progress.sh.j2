@@ -1,0 +1,53 @@
+#!/bin/bash
+# Writes pipeline image progress metrics to node_exporter textfile collector
+RESULTS_DIR="/mnt/beegfs/results"
+OUTFILE="/var/lib/node_exporter/textfile_collector/pipeline_progress.prom"
+TMPFILE="${OUTFILE}.tmp"
+MYSQL_CMD="mysql -u {{ db_user }} -p{{ db_password }} {{ db_name }} -sNe"
+
+# Get active running job from MySQL
+ACTIVE_JOB=$($MYSQL_CMD \
+    "SELECT job_id FROM jobs WHERE status='running' ORDER BY job_id DESC LIMIT 1;" 2>/dev/null)
+
+if [ -z "$ACTIVE_JOB" ]; then
+    ACTIVE_JOB=$($MYSQL_CMD \
+        "SELECT job_id FROM jobs WHERE status='complete' ORDER BY job_id DESC LIMIT 1;" 2>/dev/null)
+fi
+
+EXPECTED_IMAGES=0
+if [ -n "$ACTIVE_JOB" ]; then
+    EXPECTED_IMAGES=$($MYSQL_CMD \
+        "SELECT COALESCE(total_images,0) FROM jobs WHERE job_id=${ACTIVE_JOB};" 2>/dev/null)
+fi
+
+# Count total rows across all CSV shards for active job
+TOTAL_ROWS=0
+SHARD_COUNT=0
+EXPECTED_SHARDS=0
+if [ -n "$ACTIVE_JOB" ] && [ -d "$RESULTS_DIR/$ACTIVE_JOB" ]; then
+    for f in "$RESULTS_DIR/$ACTIVE_JOB"/part_*.csv; do
+        [ -f "$f" ] || continue
+        LINES=$(wc -l < "$f")
+        TOTAL_ROWS=$(( TOTAL_ROWS + LINES - 1 ))
+        SHARD_COUNT=$(( SHARD_COUNT + 1 ))
+    done
+    EXPECTED_SHARDS=$($MYSQL_CMD \
+        "SELECT COALESCE(FLOOR(total_images/1000),0) FROM jobs WHERE job_id=${ACTIVE_JOB};" 2>/dev/null)
+fi
+
+cat > "$TMPFILE" << EOF
+# HELP pipeline_images_processed_total Total number of images processed and written to results
+# TYPE pipeline_images_processed_total gauge
+pipeline_images_processed_total ${TOTAL_ROWS}
+# HELP pipeline_shards_written_total Number of CSV result shards written
+# TYPE pipeline_shards_written_total gauge
+pipeline_shards_written_total ${SHARD_COUNT}
+# HELP pipeline_shards_expected_total Expected total number of CSV result shards
+# TYPE pipeline_shards_expected_total gauge
+pipeline_shards_expected_total ${EXPECTED_SHARDS}
+# HELP pipeline_images_expected_total Expected total number of images to process
+# TYPE pipeline_images_expected_total gauge
+pipeline_images_expected_total ${EXPECTED_IMAGES}
+EOF
+mv "$TMPFILE" "$OUTFILE"
+chown almalinux:almalinux "$OUTFILE"

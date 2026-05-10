@@ -1,0 +1,65 @@
+---
+- name: Deploy Spark master systemd service (host only)
+  template:
+    src: spark-master.service.j2
+    dest: /etc/systemd/system/spark-master.service
+    owner: root
+    group: root
+    mode: '0644'
+  become: yes
+  when: inventory_hostname in groups['host']
+  notify: systemd daemon reload
+
+- name: Enable and start Spark master (host only)
+  systemd:
+    name: spark-master
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  become: yes
+  when: inventory_hostname in groups['host']
+
+- name: Deploy Spark worker systemd service (workers only)
+  template:
+    src: spark-worker.service.j2
+    dest: /etc/systemd/system/spark-worker.service
+    owner: root
+    group: root
+    mode: '0644'
+  become: yes
+  when: inventory_hostname in groups['workers']
+  notify: systemd daemon reload
+
+- name: Enable and start Spark worker (workers only)
+  systemd:
+    name: spark-worker
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  become: yes
+  when: inventory_hostname in groups['workers']
+
+- name: Wait for Spark master UI to be ready (host only)
+  wait_for:
+    port: "{{ spark_master_ui_port }}"
+    delay: 3
+    timeout: 60
+  when: inventory_hostname in groups['host']
+
+- name: Create Spark logs directory on BeeGFS
+  file:
+    path: /mnt/beegfs/spark-logs
+    state: directory
+    mode: '0777'
+    owner: almalinux
+    group: almalinux
+  become: yes
+
+- name: Create Spark work directory on BeeGFS
+  file:
+    path: /mnt/beegfs/spark-work
+    state: directory
+    mode: '0777'
+    owner: almalinux
+    group: almalinux
+  become: yes

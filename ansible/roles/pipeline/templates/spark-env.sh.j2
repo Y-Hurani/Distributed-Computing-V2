@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+export JAVA_HOME=/usr/lib/jvm/java-11-openjdk
+export SPARK_HOME={{ spark_install_dir }}
+export SPARK_MASTER_HOST={{ groups['host'][0] }}
+export SPARK_MASTER_PORT={{ spark_master_port }}
+export SPARK_WORKER_CORES={{ spark_worker_cores }}
+export SPARK_WORKER_MEMORY={{ spark_worker_memory }}
+export SPARK_LOG_DIR={{ spark_log_dir }}
+export SPARK_HISTORY_OPTS="-Dspark.history.fs.logDirectory={{ spark_log_dir }}"
+

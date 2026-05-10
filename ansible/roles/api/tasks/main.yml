@@ -1,0 +1,127 @@
+---
+- name: Install Flask and dependencies
+  pip:
+    name:
+      - flask
+      - mysql-connector-python
+      - requests
+    executable: pip3
+  become: yes
+
+- name: Create API directory
+  file:
+    path: /opt/api
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Create Flask log directory
+  file:
+    path: /var/log/flask
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Deploy API routes
+  template:
+    src: api_routes.py.j2
+    dest: /opt/api/api_routes.py
+    owner: almalinux
+    group: almalinux
+    mode: '0644'
+  become: yes
+
+- name: Deploy main Flask application
+  template:
+    src: flask_app.py.j2
+    dest: /opt/api/flask_app.py
+    owner: almalinux
+    group: almalinux
+    mode: '0644'
+  become: yes
+
+- name: Deploy Flask systemd service
+  template:
+    src: flask_service.service.j2
+    dest: /etc/systemd/system/flask-ui.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: systemd daemon reload
+  become: yes
+
+- name: Enable and start Flask UI service
+  systemd:
+    name: flask-ui
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  become: yes
+
+- name: Wait for Flask to be ready
+  wait_for:
+    port: 5000
+    delay: 2
+    timeout: 30
+
+- name: Verify Flask is responding
+  uri:
+    url: "http://localhost:5000/api/health"
+    method: GET
+    status_code: 200
+  register: flask_check
+  retries: 3
+  delay: 2
+
+- name: Deploy upload validator
+  template:
+    src: upload_validator.py.j2
+    dest: /opt/api/upload_validator.py
+    owner: almalinux
+    group: almalinux
+    mode: '0644'
+  become: yes
+
+- name: Deploy job runner
+  template:
+    src: job_runner.py.j2
+    dest: /opt/api/job_runner.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Deploy job runner systemd service
+  template:
+    src: job_runner.service.j2
+    dest: /etc/systemd/system/job-runner.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: systemd daemon reload
+  become: yes
+
+- name: Create BeeGFS job directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  loop:
+    - /mnt/beegfs/quarantine
+    - /mnt/beegfs/uploads
+    - /mnt/beegfs/results
+  become: yes
+
+- name: Enable and start job runner service
+  systemd:
+    name: job-runner
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  become: yes

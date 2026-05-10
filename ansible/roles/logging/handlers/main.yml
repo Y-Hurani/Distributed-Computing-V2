@@ -1,0 +1,17 @@
+---
+- name: systemd daemon reload
+  systemd:
+    daemon_reload: yes
+  become: yes
+
+- name: restart loki
+  systemd:
+    name: loki
+    state: restarted
+  become: yes
+
+- name: restart promtail
+  systemd:
+    name: promtail
+    state: restarted
+  become: yes

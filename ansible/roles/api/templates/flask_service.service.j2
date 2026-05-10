@@ -1,0 +1,17 @@
+[Unit]
+Description=Image Pipeline Flask UI
+After=network.target mysqld.service
+
+[Service]
+Type=simple
+User=almalinux
+Group=almalinux
+WorkingDirectory=/opt/api
+ExecStart=/usr/bin/python3 /opt/api/flask_app.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

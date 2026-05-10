@@ -1,0 +1,55 @@
+---
+- name: Check if storage already initialised
+  stat:
+    path: /opt/beegfs/storage/originalNodeID
+  register: storage_init
+
+- name: Clear incomplete storage directory
+  file:
+    path: /opt/beegfs/storage
+    state: absent
+  when: not storage_init.stat.exists
+
+- name: Create BeeGFS storage target directory
+  file:
+    path: /opt/beegfs/storage
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Configure BeeGFS storage daemon
+  shell: >
+    /opt/beegfs/sbin/beegfs-setup-storage
+    -p /opt/beegfs/storage
+    -s {{ groups['workers'].index(inventory_hostname) + 1 }}
+    -i {{ groups['workers'].index(inventory_hostname) + 101 }}
+    -m {{ hostvars[groups['host'][0]]['ip'][0] }}
+  args:
+    creates: /opt/beegfs/storage/originalNodeID
+
+- name: Set management host in storage config
+  lineinfile:
+    path: /etc/beegfs/beegfs-storage.conf
+    regexp: '^sysMgmtdHost'
+    line: 'sysMgmtdHost = {{ hostvars[groups["host"][0]]["ip"][0] }}'
+
+- name: Set storage target directory in config
+  lineinfile:
+    path: /etc/beegfs/beegfs-storage.conf
+    regexp: '^storeStorageDirectory'
+    line: 'storeStorageDirectory = /opt/beegfs/storage'
+
+- name: Disable connection authentication in storage config
+  lineinfile:
+    path: /etc/beegfs/beegfs-storage.conf
+    regexp: '^connDisableAuthentication'
+    line: 'connDisableAuthentication = true'
+  become: yes
+
+- name: Enable and start BeeGFS storage daemon
+  systemd:
+    name: beegfs-storage
+    enabled: yes
+    state: started
+    daemon_reload: yes

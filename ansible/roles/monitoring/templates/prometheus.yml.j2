@@ -1,0 +1,51 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: 'image-pipeline'
+    environment: 'production'
+
+scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:{{ prometheus_port }}']
+
+  - job_name: 'node_exporter'
+    static_configs:
+      - targets: ['localhost:{{ node_exporter_port }}']
+        labels:
+          instance: 'host'
+          node_name: 'host'
+{% for host in groups['workers'] %}
+      - targets: ['{{ hostvars[host]['ip'][0] }}:{{ node_exporter_port }}']
+        labels:
+          instance: '{{ hostvars[host]['ip'][0] }}'
+          node_name: 'worker-{{ loop.index }}'
+{% endfor %}
+
+  - job_name: 'spark'
+    metrics_path: '/metrics/prometheus'
+    static_configs:
+      - targets: ['localhost:{{ spark_metrics_port }}']
+        labels:
+          instance: 'host'
+          node_name: 'spark-master'
+  - job_name: 'beegfs'
+    static_configs:
+      - targets: ['localhost:{{ beegfs_exporter_port }}']
+        labels:
+          instance: 'host'
+          node_name: 'host'
+{% for host in groups['workers'] %}
+      - targets: ['{{ hostvars[host]['ip'][0] }}:{{ beegfs_exporter_port }}']
+        labels:
+          instance: '{{ hostvars[host]['ip'][0] }}'
+          node_name: 'worker-{{ loop.index }}'
+{% endfor %}
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+
+rule_files: []

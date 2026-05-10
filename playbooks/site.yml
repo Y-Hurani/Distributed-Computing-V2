@@ -1,0 +1,66 @@
+- name: Base system configuration
+  hosts: all
+  become: yes
+  roles:
+    - common
+    - java
+  tags: base
+
+- name: BeeGFS setup on host
+  hosts: host
+  become: yes
+  roles:
+    - beegfs
+  tags: beegfs
+
+- name: BeeGFS setup on workers
+  hosts: workers
+  become: yes
+  roles:
+    - beegfs
+  tags: beegfs
+
+- name: Wait for storage targets to be ready
+  hosts: host
+  become: yes
+  tags: beegfs
+  tasks:
+    - name: Wait for all storage targets to come online
+      shell: beegfs-check-servers 2>&1 | grep -c "reachable"
+      register: storage_check
+      retries: 10
+      delay: 15
+      until: storage_check.stdout | int >= 2
+      ignore_errors: yes
+
+- name: Host services (MySQL, API, Monitoring, Logging)
+  hosts: host
+  become: yes
+  roles:
+    - mysql
+    - api
+    - monitoring
+    - logging
+  tags: host_services
+
+- name: Worker dependencies (image processing libraries)
+  hosts: all
+  become: yes
+  roles:
+    - bioinformatics
+  tags: bioinformatics
+
+- name: Worker monitoring and logging
+  hosts: workers
+  become: yes
+  roles:
+    - monitoring
+    - logging
+  tags: worker_services
+
+- name: Spark and feature extraction pipeline
+  hosts: all
+  become: yes
+  roles:
+    - pipeline
+  tags: pipeline

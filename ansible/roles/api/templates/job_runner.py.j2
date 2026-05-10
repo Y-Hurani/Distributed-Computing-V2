@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+import time
+import subprocess
+import logging
+import mysql.connector
+from mysql.connector import Error
+from logging.handlers import RotatingFileHandler
+
+LOG_PATH   = '/var/log/pipeline/job_runner.log'
+POLL_INTERVAL = 10  # seconds
+
+
+
+
+handler = RotatingFileHandler(LOG_PATH, maxBytes=10*1024*1024, backupCount=5)
+handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+logger = logging.getLogger('job_runner')
+logger.setLevel(logging.INFO)
+logger.addHandler(handler)
+
+
+
+DB_CONFIG = {
+    'host':     'localhost',
+    'user':     '{{ db_user }}',
+    'password': '{{ db_password }}',
+    'database': '{{ db_name }}',
+}
+
+
+def get_conn():
+    return mysql.connector.connect(**DB_CONFIG)
+
+
+def get_next_queued_job():
+    conn = get_conn()
+    cursor = conn.cursor(dictionary=True)
+    # Hardcoded queries, my favorite
+    cursor.execute("""
+        SELECT job_id FROM jobs
+        WHERE status = 'queued'
+        ORDER BY submitted_at ASC
+        LIMIT 1
+    """)
+    row = cursor.fetchone()
+    cursor.close()
+    conn.close()
+    return row['job_id'] if row else None
+
+
+def is_job_running():
+    conn = get_conn()
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) FROM jobs WHERE status = 'running'")
+    count = cursor.fetchone()[0]
+    cursor.close()
+    conn.close()
+    return count > 0
+
+
+def run_job(job_id):
+    logger.info("Starting job_id=%d", job_id)
+    log_path = f"/var/log/pipeline/job_{job_id}.log"
+    try:
+        result = subprocess.run(
+            ['/opt/pipeline/run_pipeline.sh', str(job_id)],
+            capture_output=False,
+            timeout=186400,  # 50hr
+        )
+        if result.returncode == 0:
+            logger.info("job_id=%d completed successfully", job_id)
+        else:
+            logger.error("job_id=%d failed with exit code %d", job_id, result.returncode)
+            # Error message already written to MySQL by run_pipeline.sh
+    except subprocess.TimeoutExpired:
+        logger.error("job_id=%d timed out after 24 hours", job_id)
+        try:
+            conn = get_conn()
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE jobs SET status='failed', completed_at=NOW(),
+                error_message='Job timed out after 24 hours'
+                WHERE job_id=%s
+            """, (job_id,))
+            conn.commit()
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            logger.error("Failed to update timeout status for job_id=%d: %s", job_id, e)
+    except Exception as e:
+        logger.error("Unexpected error running job_id=%d: %s", job_id, e)
+
+
+def main():
+    logger.info("Job runner started — polling every %ds", POLL_INTERVAL)
+    while True:
+        try:
+            if not is_job_running():
+                job_id = get_next_queued_job()
+                if job_id:
+                    logger.info("Found queued job_id=%d — starting", job_id)
+                    run_job(job_id)
+                else:
+                    logger.debug("No queued jobs — sleeping")
+            else:
+                logger.debug("Job already running — sleeping")
+        except Error as e:
+            logger.error("Database error in poll loop: %s", e)
+        except Exception as e:
+            logger.error("Unexpected error in poll loop: %s", e)
+        time.sleep(POLL_INTERVAL)
+
+
+if __name__ == '__main__':
+    main()
+

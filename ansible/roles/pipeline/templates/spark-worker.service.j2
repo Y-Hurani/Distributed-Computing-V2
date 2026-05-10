@@ -1,0 +1,14 @@
+[Unit]
+Description=Apache Spark Worker
+After=network.target spark-master.service
+[Service]
+Type=forking
+User=almalinux
+Group=almalinux
+ExecStart={{ spark_install_dir }}/sbin/start-worker.sh spark://{{ hostvars[groups['host'][0]]['ip'][0] }}:{{ spark_master_port }}
+ExecStop={{ spark_install_dir }}/sbin/stop-worker.sh
+Environment=JAVA_HOME=/usr/lib/jvm/java-11-openjdk
+Environment=SPARK_HOME={{ spark_install_dir }}
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

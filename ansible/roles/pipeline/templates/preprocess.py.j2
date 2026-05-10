@@ -1,0 +1,143 @@
+{% raw %}
+#!/usr/bin/env python3
+import argparse
+import numpy as np
+from pyspark.sql import SparkSession
+from pyspark.sql.types import StructType, StructField, IntegerType, BinaryType, StringType
+
+AUGMENTATIONS = ['original', 'hflip', 'rot_pos15', 'rot_neg15', 'brightness', 'noise',
+                 'blur', 'sharpen', 'rot_pos45', 'contrast', 'zoom', 'vflip']
+
+def augment_image(img, aug_type, seed):
+    import cv2
+    import numpy as np
+    img = img.copy()
+    rng = np.random.default_rng(seed)
+    # A switch case? What's that?
+
+    if aug_type == 'original':
+        pass
+    elif aug_type == 'hflip':
+        img = cv2.flip(img, 1)
+    elif aug_type == 'vflip':
+        img = cv2.flip(img, 0)
+    elif aug_type == 'rot_pos15':
+        M = cv2.getRotationMatrix2D((112, 112), 15, 1.0)
+        img = cv2.warpAffine(img, M, (224, 224))
+    elif aug_type == 'rot_neg15':
+        M = cv2.getRotationMatrix2D((112, 112), -15, 1.0)
+        img = cv2.warpAffine(img, M, (224, 224))
+    elif aug_type == 'rot_pos45':
+        M = cv2.getRotationMatrix2D((112, 112), 45, 1.0)
+        img = cv2.warpAffine(img, M, (224, 224))
+    elif aug_type == 'brightness':
+        factor = rng.uniform(0.7, 1.3)
+        img = np.clip(img.astype(np.float32) * factor, 0, 255).astype(np.uint8)
+    elif aug_type == 'noise':
+        noise = rng.normal(0, 10, img.shape).astype(np.float32)
+        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+    elif aug_type == 'blur':
+        img = cv2.GaussianBlur(img, (7, 7), sigmaX=2.0)
+    elif aug_type == 'sharpen':
+        blurred = cv2.GaussianBlur(img, (0, 0), sigmaX=3.0)
+        img = cv2.addWeighted(img, 1.5, blurred, -0.5, 0)
+    elif aug_type == 'contrast':
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        l = clahe.apply(l)
+        img = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+    elif aug_type == 'zoom':
+        h, w = img.shape[:2]
+        crop = int(h * 0.25 // 2)
+        img = img[crop:h-crop, crop:w-crop]
+        img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_CUBIC)
+    return img
+
+
+def make_process_partition(no_augment):
+    aug_list = ['original'] if no_augment else AUGMENTATIONS
+
+    def process_partition(records):
+        import cv2
+        import numpy as np
+        for image_id, label, img_bytes in records:
+            try:
+                raw = np.frombuffer(img_bytes, dtype=np.uint8)
+                if raw.size == 28 * 28:
+                    raw = raw.reshape(28, 28)
+                    raw = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+                else:
+                    raw = raw.reshape(28, 28, 3)
+                upscaled = cv2.resize(raw, (224, 224), interpolation=cv2.INTER_CUBIC)
+                for aug_idx, aug_type in enumerate(aug_list):
+                    seed = image_id * 100 + aug_idx
+                    augmented = augment_image(upscaled, aug_type, seed)
+                    yield (
+                        int(image_id), int(aug_idx), str(aug_type), int(label),
+                        bytearray(augmented.tobytes()), 224, 224, 3,
+                    )
+            except Exception:
+                continue
+
+    return process_partition
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--job-id',      required=True, type=int)
+    parser.add_argument('--input-path',  required=True)
+    parser.add_argument('--output-path', required=True)
+    parser.add_argument('--no-augment',  action='store_true',
+                        help='Skip augmentation — process original images only')
+    args = parser.parse_args()
+
+    aug_list = ['original'] if args.no_augment else AUGMENTATIONS
+    print(f"[job={args.job_id}] Augmentation: {'disabled' if args.no_augment else f'{len(AUGMENTATIONS)} variants'}")
+
+    spark = SparkSession.builder \
+        .appName(f"Preprocess_job{args.job_id}") \
+        .config("spark.sql.parquet.compression.codec", "snappy") \
+        .getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+
+    data   = np.load(args.input_path, allow_pickle=False)
+    images = data['train_images']
+    labels = data['train_labels'].flatten()
+    N      = len(images)
+
+    print(f"[job={args.job_id}] Loaded {N} images — output will be {N * len(aug_list)} rows")
+
+    num_partitions = max(1, min(N * len(aug_list) // 1000, 12))
+    print(f"[job={args.job_id}] Using {num_partitions} partitions")
+
+    records = [
+        (i, int(labels[i]), images[i].astype(np.uint8).tobytes())
+        for i in range(N)
+    ]
+
+    process_fn = make_process_partition(args.no_augment)
+    rdd        = spark.sparkContext.parallelize(records, numSlices=num_partitions)
+    result_rdd = rdd.mapPartitions(process_fn)
+
+    schema = StructType([
+        StructField("image_id",    IntegerType(), False),
+        StructField("aug_id",      IntegerType(), False),
+        StructField("aug_type",    StringType(),  False),
+        StructField("label",       IntegerType(), False),
+        StructField("image_bytes", BinaryType(),  False),
+        StructField("height",      IntegerType(), False),
+        StructField("width",       IntegerType(), False),
+        StructField("channels",    IntegerType(), False),
+    ])
+
+    result_df = spark.createDataFrame(result_rdd, schema=schema)
+    result_df.write.mode("overwrite").partitionBy("label").parquet(args.output_path)
+
+    print(f"[job={args.job_id}] Preprocessing complete — written to {args.output_path}")
+    spark.stop()
+
+
+if __name__ == "__main__":
+    main()
+{% endraw %}

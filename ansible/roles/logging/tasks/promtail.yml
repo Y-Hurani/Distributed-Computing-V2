@@ -1,0 +1,104 @@
+---
+- name: Create Promtail directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - /opt/promtail
+    - /etc/promtail
+  become: yes
+
+- name: Download Promtail binary
+  get_url:
+    url: "https://github.com/grafana/loki/releases/download/v{{ promtail_version }}/promtail-linux-amd64.zip"
+    dest: "/tmp/promtail-linux-amd64.zip"
+    timeout: 600
+  async: 1800
+  poll: 0
+  register: promtail_download
+  become: yes
+
+- name: Wait for Promtail download
+  async_status:
+    jid: "{{ promtail_download.ansible_job_id }}"
+  register: job_result
+  until: job_result.finished
+  retries: 120
+  delay: 15
+  become: yes
+
+- name: Extract Promtail
+  unarchive:
+    src: /tmp/promtail-linux-amd64.zip
+    dest: /opt/promtail/
+    remote_src: yes
+    creates: /opt/promtail/promtail-linux-amd64
+  become: yes
+
+- name: Create Promtail symlink
+  file:
+    src: /opt/promtail/promtail-linux-amd64
+    dest: /opt/promtail/promtail
+    state: link
+  become: yes
+
+- name: Deploy Promtail config
+  template:
+    src: promtail-config.yaml.j2
+    dest: /etc/promtail/promtail-config.yaml
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart promtail
+  become: yes
+
+- name: Create Promtail systemd service
+  copy:
+    content: |
+      [Unit]
+      Description=Promtail Log Shipper
+      After=network.target
+      [Service]
+      Type=simple
+      User=root
+      ExecStart=/opt/promtail/promtail -config.file=/etc/promtail/promtail-config.yaml
+      Restart=always
+      RestartSec=10
+      StandardOutput=journal
+      StandardError=journal
+      [Install]
+      WantedBy=multi-user.target
+    dest: /etc/systemd/system/promtail.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: systemd daemon reload
+  become: yes
+
+- name: Enable and start Promtail
+  systemd:
+    name: promtail
+    enabled: yes
+    state: started
+  become: yes
+
+- name: Allow promtail to read MySQL logs
+  user:
+    name: root
+    groups: mysql
+    append: yes
+  become: yes
+  when: inventory_hostname in groups['host']
+
+- name: Fix MySQL log permissions for Promtail
+  file:
+    path: /var/log/mysql
+    mode: '0750'
+    owner: mysql
+    group: mysql
+    recurse: yes
+  become: yes
+  when: inventory_hostname in groups['host']

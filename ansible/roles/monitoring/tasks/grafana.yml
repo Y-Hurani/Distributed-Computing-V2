@@ -1,0 +1,95 @@
+---
+- name: Add Grafana repository
+  yum_repository:
+    name: grafana
+    description: Grafana Repository
+    baseurl: https://rpm.grafana.com
+    gpgcheck: no
+    enabled: yes
+  become: yes
+
+- name: Install Grafana
+  dnf:
+    name: grafana
+    state: present
+  become: yes
+
+- name: Create Grafana directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+  loop:
+    - /var/lib/grafana
+    - /var/lib/grafana/dashboards
+    - /var/log/grafana
+  become: yes
+
+- name: Fix Grafana directory permissions
+  file:
+    path: "{{ item }}"
+    owner: grafana
+    group: grafana
+    recurse: yes
+    mode: '0755'
+  loop:
+    - /var/lib/grafana
+    - /var/log/grafana
+    - /etc/grafana
+  become: yes
+
+- name: Create Grafana Prometheus datasource config
+  copy:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          access: proxy
+          url: http://localhost:{{ prometheus_port }}
+          isDefault: true
+          editable: true
+    dest: /etc/grafana/provisioning/datasources/prometheus.yml
+    owner: root
+    group: grafana
+    mode: '0644'
+  become: yes
+
+- name: Configure Grafana dashboard provider
+  copy:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: 'default'
+          orgId: 1
+          folder: ''
+          type: file
+          disableDeletion: false
+          updateIntervalSeconds: 10
+          allowUiUpdates: true
+          options:
+            path: /etc/grafana/provisioning/dashboards
+    dest: /etc/grafana/provisioning/dashboards/dashboards.yml
+    owner: root
+    group: grafana
+    mode: '0644'
+  become: yes
+
+- name: Deploy Grafana main config
+  template:
+    src: grafana.ini.j2
+    dest: /etc/grafana/grafana.ini
+    owner: root
+    group: grafana
+    mode: '0640'
+  become: yes
+  notify: reload grafana
+- name: Start Grafana service
+  systemd:
+    name: grafana-server
+    enabled: yes
+    state: started
+  become: yes
+  notify: reload grafana

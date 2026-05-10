@@ -1,0 +1,54 @@
+---
+- name: Check if meta already initialised
+  stat:
+    path: /opt/beegfs/meta/originalNodeID
+  register: meta_init
+
+- name: Clear incomplete meta directory
+  file:
+    path: /opt/beegfs/meta
+    state: absent
+  when: not meta_init.stat.exists
+
+- name: Create BeeGFS metadata data directory
+  file:
+    path: /opt/beegfs/meta
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Configure BeeGFS metadata daemon
+  shell: >
+    /opt/beegfs/sbin/beegfs-setup-meta
+    -p /opt/beegfs/meta
+    -s 1
+    -m {{ hostvars[groups['host'][0]]['ip'][0] }}
+  args:
+    creates: /opt/beegfs/meta/originalNodeID
+
+- name: Set management host in metadata config
+  lineinfile:
+    path: /etc/beegfs/beegfs-meta.conf
+    regexp: '^sysMgmtdHost'
+    line: 'sysMgmtdHost = {{ hostvars[groups["host"][0]]["ip"][0] }}'
+
+- name: Set metadata store directory in config
+  lineinfile:
+    path: /etc/beegfs/beegfs-meta.conf
+    regexp: '^storeMetaDirectory'
+    line: 'storeMetaDirectory = /opt/beegfs/meta'
+
+- name: Disable connection authentication in meta config
+  lineinfile:
+    path: /etc/beegfs/beegfs-meta.conf
+    regexp: '^connDisableAuthentication'
+    line: 'connDisableAuthentication = true'
+  become: yes
+
+- name: Enable and start BeeGFS metadata daemon
+  systemd:
+    name: beegfs-meta
+    enabled: yes
+    state: started
+    daemon_reload: yes

@@ -1,0 +1,10 @@
+spark.master                     spark://{{ groups['host'][0] }}:{{ spark_master_port }}
+spark.eventLog.enabled           true
+spark.eventLog.dir               {{ spark_log_dir }}
+spark.executor.cores             {{ spark_executor_cores }}
+spark.executor.memory            {{ spark_executor_memory }}
+spark.driver.memory              {{ spark_driver_memory }}
+spark.serializer                 org.apache.spark.serializer.KryoSerializer
+spark.sql.parquet.compression.codec snappy
+spark.metrics.conf               {{ spark_install_dir }}/conf/metrics.properties
+spark.ui.prometheus.enabled      true

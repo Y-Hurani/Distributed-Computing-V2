@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+import mysql.connector
+from mysql.connector import Error
+import subprocess
+import os
+import csv
+import io
+import math
+
+# Database config
+DB_CONFIG = {
+    'host': 'localhost',
+    'user': '{{ db_user }}',
+    'password': '{{ db_password }}',
+    'database': '{{ db_name }}'
+}
+def get_db_connection():
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        return conn
+    except Error as e:
+        print(f"ERROR: MySQL failed: {e}")
+        print(f"DEBUG: Conecting to {DB_CONFIG['host']} as {DB_CONFIG['user']}")
+        return None
+
+def fetch_from_hdfs(hdfs_path):
+    try:
+        env = os.environ.copy()
+        env['HADOOP_HOME'] = '/opt/hadoop'
+        env['PATH'] = '/opt/hadoop/bin:' + env.get('PATH', '/usr/local/bin:/usr/bin:/bin')
+        env['JAVA_HOME'] = '/usr/lib/jvm/jre-11-openjdk'
+
+        result = subprocess.run(
+            ['/opt/hadoop/bin/hdfs', 'dfs', '-cat', hdfs_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env
+        )
+        if result.returncode != 0:
+            print(f"ERROR: HDFS fetch failed for {hdfs_path}: {result.stderr}")
+            return None
+        return result.stdout
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: HDFS fetch timed out for {hdfs_path}")
+        return None
+    except Exception as e:
+        print(f"ERROR: HDFS fetch exception for {hdfs_path}: {e}")
+        return None
+
+def parse_hhr_results(hhr_content):
+    try:
+        reader = csv.DictReader(io.StringIO(hhr_content))
+
+        for row in reader:
+            score_mean = float(row.get('score_mean')) if row.get('score_mean') else None
+            score_std = float(row.get('score_std')) if row.get('score_std') else None
+            score_gmean = float(row.get('score_gmean')) if row.get('score_gmean') else None
+            if score_mean is not None and math.isnan(score_mean):
+                score_mean = None
+            if score_std is not None and math.isnan(score_std):
+                score_std = None
+            if score_gmean is not None and math.isnan(score_gmean):
+                score_gmean = None
+            return {
+                'best_hit': row.get('best_hit'),
+                'best_evalue': float(row.get('best_evalue', 'inf')),
+                'best_score': float(row.get('best_score', 0)),
+                'score_mean': score_mean,
+                'score_std': score_std,
+                'score_gmean': score_gmean
+            }
+
+
+        # No rows found: Default
+        return {
+            'best_hit': None,
+            'best_evalue': None,
+            'best_score': 0,
+            'score_mean': None,
+            'score_std': None,
+            'score_gmean': None
+        }
+    except Exception as e:
+        print(f"ERROR: Failed to parse CSV: {e}")
+        return {
+            'best_hit': None,
+            'best_evalue': None,
+            'best_score': 0,
+            'score_mean': None,
+            'score_std': None,
+            'score_gmean': None
+        }
+
+def get_queue_stats():
+    try:
+        from celery import Celery
+        app = Celery('protein_pipeline', broker='pyamqp://guest@{{ groups["host"][0] }}//')
+        inspector = app.control.inspect()
+        active = inspector.active()
+        reserved = inspector.reserved()
+        active_count = sum(len(tasks) for tasks in (active or {}).values())
+        reserved_count = sum(len(tasks) for tasks in (reserved or {}).values())
+        return {
+            'active_tasks': active_count,
+            'reserved_tasks': reserved_count,
+            'total_queued': active_count + reserved_count
+        }
+    except Exception as e:
+        print(f"ERROR: Failed to get queue stats: {e}")
+        return {
+            'active_tasks': 0,
+            'reserved_tasks': 0,
+            'total_queued': 0
+        }
+
+def submit_jobs_to_celery(protein_ids):
+    try:
+        from celery import Celery
+        app = Celery('protein_pipeline', broker='pyamqp://guest@{{ groups["host"][0] }}//') 
+        submitted = 0
+        for protein_id in protein_ids:
+            try:
+                app.send_task(
+                    'tasks.process_protein_from_proteome',
+                    args=(protein_id,),
+                    queue='celery'
+                )
+                submitted += 1
+            except Exception as e:
+                print(f"[ERROR] Failed to submit {protein_id}: {e}")
+        return {
+            'submitted': submitted,
+            'total': len(protein_ids),
+            'failed': len(protein_ids) - submitted
+        }
+    except Exception as e:
+        print(f"[ERROR] Failed to submit jobs: {e}")
+        return {
+            'submitted': 0,
+            'total': len(protein_ids),
+            'failed': len(protein_ids)
+        }

@@ -1,0 +1,25 @@
+---
+- name: Create celery_app directory
+  file:
+    path: /opt/celery_app
+    state: directory
+    mode: '0755'
+
+- name: Deploy test orchestrator script
+  copy:
+    src: test_orchestrator.py
+    dest: /opt/celery_app/test_orchestrator.py
+    mode: '0755'
+
+- name: Deploy orchestrator from template
+  template:
+    src: orchestrator.py.j2
+    dest: /opt/celery_app/orchestrator.py
+    mode: '0755'
+  vars:
+    rabbitmq_host: "{{ groups['host'][0] }}"
+
+- name: Copy experiment_ids.txt
+  copy:
+    src: experiment_ids.txt
+    dest: /opt/celery_app/experiment_ids.txt

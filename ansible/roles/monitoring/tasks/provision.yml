@@ -1,0 +1,84 @@
+---
+- name: Ensure Grafana provisioning directories exist
+  file:
+    path: /etc/grafana/provisioning/{{ item }}
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+  loop:
+    - dashboards
+    - datasources
+  become: yes
+
+- name: Remove stale prometheus.yml datasource file
+  file:
+    path: /etc/grafana/provisioning/datasources/prometheus.yml
+    state: absent
+  become: yes
+  notify: reload grafana
+
+- name: Deploy Grafana datasources
+  template:
+    src: grafana-datasources.yml.j2
+    dest: /etc/grafana/provisioning/datasources/datasources.yml
+    owner: grafana
+    group: grafana
+    mode: '0644'
+  become: yes
+  notify: reload grafana
+
+- name: Deploy Grafana dashboard provisioner
+  template:
+    src: grafana-dashboards.yml.j2
+    dest: /etc/grafana/provisioning/dashboards/dashboards.yml
+    owner: grafana
+    group: grafana
+    mode: '0644'
+  become: yes
+  notify: reload grafana
+
+- name: Deploy Grafana pipeline dashboard
+  template:
+    src: grafana-pipeline-dashboard.json.j2
+    dest: /etc/grafana/provisioning/dashboards/pipeline.json
+    owner: grafana
+    group: grafana
+    mode: '0644'
+  become: yes
+  notify: reload grafana
+
+- name: Deploy pipeline progress script
+  template:
+    src: pipeline_progress.sh.j2
+    dest: /usr/local/bin/pipeline_progress.sh
+    owner: root
+    group: root
+    mode: '0755'
+  become: yes
+
+- name: Create cron job to run progress script every 30 seconds
+  cron:
+    name: "pipeline progress metrics"
+    job: "/usr/local/bin/pipeline_progress.sh"
+    minute: "*"
+    hour: "*"
+    day: "*"
+    month: "*"
+    weekday: "*"
+  become: yes
+
+- name: Create second cron entry offset by 30 seconds
+  cron:
+    name: "pipeline progress metrics offset"
+    job: "sleep 30 && /usr/local/bin/pipeline_progress.sh"
+    minute: "*"
+    hour: "*"
+    day: "*"
+    month: "*"
+    weekday: "*"
+  become: yes
+
+- name: Run pipeline progress script immediately to seed metric
+  command: /usr/local/bin/pipeline_progress.sh
+  become: yes

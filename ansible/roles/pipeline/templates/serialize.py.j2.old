@@ -1,0 +1,56 @@
+{% raw %}
+#!/usr/bin/env python3
+"""Serialize extracted image directory into a single NPZ file for efficient BeeGFS reads."""
+
+import os
+import sys
+import argparse
+import numpy as np
+from PIL import Image
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--input-path',  required=True)
+    parser.add_argument('--output-path', required=True)
+    parser.add_argument('--job-id',      required=True, type=int)
+    args = parser.parse_args()
+
+    print(f"[job={args.job_id}] Serializing images from {args.input_path}")
+
+    extensions = {'.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp'}
+    image_files = []
+    for root, _, files in os.walk(args.input_path):
+        for fname in files:
+            if os.path.splitext(fname)[1].lower() in extensions:
+                image_files.append(os.path.join(root, fname))
+
+    image_files.sort()
+    total = len(image_files)
+    print(f"[job={args.job_id}] Found {total} images")
+
+    if total == 0:
+        print("ERROR: No images found", file=sys.stderr)
+        sys.exit(1)
+
+    images = []
+    failed = 0
+    for i, path in enumerate(image_files):
+        try:
+            img = Image.open(path).convert('L')
+            images.append(np.array(img, dtype=np.uint8))
+        except Exception as e:
+            print(f"WARNING: Failed to load {path}: {e}", file=sys.stderr)
+            failed += 1
+        if i % 5000 == 0:
+            print(f"[job={args.job_id}] Loaded {i}/{total} images...")
+
+    print(f"[job={args.job_id}] Loaded {len(images)} images ({failed} failed)")
+
+    arr = np.array(images, dtype=np.uint8)
+    os.makedirs(os.path.dirname(args.output_path), exist_ok=True)
+    np.savez_compressed(args.output_path, images=arr)
+    print(f"[job={args.job_id}] Saved NPZ to {args.output_path} — shape {arr.shape}")
+
+if __name__ == '__main__':
+    main()
+{% endraw %}

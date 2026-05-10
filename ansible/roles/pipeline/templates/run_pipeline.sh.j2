@@ -1,0 +1,190 @@
+#!/bin/bash
+# Pipeline runner — accepts job_id as $1
+# job_id=1: OctMNIST benchmark — preprocess (augment) then extract from Parquet
+# job_id>1: user upload — extract directly from uploaded file, no preprocessing
+
+JOB_ID=$1
+if [ -z "$JOB_ID" ]; then
+    echo "ERROR: job_id argument required"
+    exit 1
+fi
+
+LOGFILE="/var/log/pipeline/job_${JOB_ID}.log"
+SPARK_SUBMIT="/opt/spark/bin/spark-submit"
+MASTER="spark://{{ groups['host'][0] }}:{{ spark_master_port }}"
+MAX_RETRIES=5
+BASE_DELAY=30
+
+UPLOAD_DIR="/mnt/beegfs/uploads/${JOB_ID}"
+PREPROCESSED_PATH="/mnt/beegfs/data/preprocessed/${JOB_ID}"
+RESULTS_PATH="/mnt/beegfs/results/${JOB_ID}"
+
+mkdir -p /var/log/pipeline
+mkdir -p "$RESULTS_PATH"
+
+log() {
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [job=${JOB_ID}] $1" | tee -a "$LOGFILE"
+}
+
+mysql_exec() {
+    mysql -u {{ db_user }} -p{{ db_password }} {{ db_name }} -e "$1" 2>/dev/null
+}
+
+set_status() {
+    local status=$1
+    local extra=${2:-""}
+    mysql_exec "UPDATE jobs SET status='${status}' ${extra} WHERE job_id=${JOB_ID};"
+}
+
+run_job() {
+    local job_script=$1
+    local job_name=$2
+    local spark_args=${3:-""}
+    local script_args=${4:-""}
+    local attempt=1
+    local delay=$BASE_DELAY
+
+    while [ $attempt -le $MAX_RETRIES ]; do
+        log "Starting ${job_name} (attempt ${attempt}/${MAX_RETRIES})"
+        $SPARK_SUBMIT \
+            --master $MASTER \
+            --deploy-mode client \
+            --driver-memory {{ spark_driver_memory }} \
+            --executor-cores {{ spark_executor_cores }} \
+            --executor-memory {{ spark_executor_memory }} \
+            --conf spark.driver.host={{ groups['host'][0] }} \
+            --conf spark.driver.bindAddress=0.0.0.0 \
+            $spark_args \
+            $job_script $script_args >> "$LOGFILE" 2>&1
+        EXIT_CODE=$?
+        if [ $EXIT_CODE -eq 0 ]; then
+            log "${job_name} completed successfully on attempt ${attempt}"
+            return 0
+        else
+            log "ERROR: ${job_name} failed on attempt ${attempt} with exit code ${EXIT_CODE}"
+            if [ $attempt -lt $MAX_RETRIES ]; then
+                log "Retrying in ${delay}s"
+                sleep $delay
+                delay=$((delay * 2))
+            fi
+        fi
+        attempt=$((attempt + 1))
+    done
+    log "FATAL: ${job_name} failed after ${MAX_RETRIES} attempts"
+    return 1
+}
+
+set_status "running" ", started_at=NOW()"
+
+if [ "$JOB_ID" -eq 1 ]; then
+    # ── OctMNIST benchmark ────────────────────────────────────────────────────
+    # Fixed known path — no discovery needed
+    INPUT_PATH="/mnt/beegfs/data/octmnist.npz"
+    AUG_MULTIPLIER=12
+
+    log "Pipeline started — OctMNIST benchmark, input=${INPUT_PATH}"
+
+    TOTAL_IMAGES=$(python3 -c "
+import numpy as np
+d = np.load('${INPUT_PATH}', allow_pickle=False)
+print(len(d['train_images']))
+" 2>/dev/null)
+    EXPECTED_ROWS=$((TOTAL_IMAGES * AUG_MULTIPLIER))
+
+    log "Dataset: ${TOTAL_IMAGES} images x ${AUG_MULTIPLIER} augmentations = ${EXPECTED_ROWS} expected rows"
+    mysql_exec "UPDATE jobs SET total_images=${TOTAL_IMAGES} WHERE job_id=${JOB_ID};"
+
+    # Stage 1: Preprocessing + augmentation
+    run_job "/opt/pipeline/preprocess.py" "Preprocess_job${JOB_ID}" \
+        "" "--job-id ${JOB_ID} --input-path ${INPUT_PATH} --output-path ${PREPROCESSED_PATH}"
+    if [ $? -ne 0 ]; then
+        log "FATAL: Preprocessing failed"
+        set_status "failed" ", completed_at=NOW(), error_message='Preprocessing stage failed — check ${LOGFILE}'"
+        exit 1
+    fi
+
+    # Stage 2: Feature extraction from Parquet
+    run_job "/opt/pipeline/feature_extraction.py" "FeatureExtraction_job${JOB_ID}" \
+        "--jars {{ jdbc_jar }}" "--job-id ${JOB_ID} --input-mode parquet --input-path ${PREPROCESSED_PATH} --output-path ${RESULTS_PATH}"
+    if [ $? -ne 0 ]; then
+        log "FATAL: Feature extraction failed"
+        set_status "failed" ", completed_at=NOW(), error_message='Feature extraction stage failed — check ${LOGFILE}'"
+        exit 1
+    fi
+
+else
+    # ── User upload ───────────────────────────────────────────────────────────
+    # Discover whether upload is a zip or npz
+    if [ -f "${UPLOAD_DIR}/input.zip" ]; then
+        INPUT_PATH="${UPLOAD_DIR}/input.zip"
+        INPUT_MODE="directory"
+        EXTRACT_PATH="/mnt/beegfs/data/extracted/${JOB_ID}"
+
+        log "Pipeline started — zip upload, extracting ${INPUT_PATH} to ${EXTRACT_PATH}"
+        mkdir -p "$EXTRACT_PATH"
+        unzip -q "$INPUT_PATH" -d "$EXTRACT_PATH"
+        if [ $? -ne 0 ]; then
+            log "FATAL: Failed to extract zip"
+            set_status "failed" ", completed_at=NOW(), error_message='Failed to extract uploaded zip'"
+            exit 1
+        fi
+        EXTRACTION_TARGET="$EXTRACT_PATH"
+
+        TOTAL_IMAGES=$(find "$EXTRACT_PATH" -type f \( \
+            -iname "*.jpg" -o -iname "*.jpeg" -o \
+            -iname "*.png" -o -iname "*.tiff" -o \
+            -iname "*.tif" -o -iname "*.bmp" \
+        \) | wc -l)
+
+        INPUT_MODE="directory"
+        EXTRACTION_TARGET="$EXTRACT_PATH"
+    elif [ -f "${UPLOAD_DIR}/input.npz" ]; then
+        INPUT_PATH="${UPLOAD_DIR}/input.npz"
+        INPUT_MODE="npz"
+        EXTRACTION_TARGET="$INPUT_PATH"
+
+        log "Pipeline started — npz upload, input=${INPUT_PATH}"
+
+        TOTAL_IMAGES=$(python3 -c "
+import numpy as np
+d = np.load('${INPUT_PATH}', allow_pickle=False)
+for key in d.files:
+    arr = d[key]
+    if arr.ndim in (3, 4):
+        print(arr.shape[0])
+        break
+" 2>/dev/null)
+
+    else
+        log "FATAL: No input file found in ${UPLOAD_DIR} (expected input.npz or input.zip)"
+        set_status "failed" ", completed_at=NOW(), error_message='No input file found for job'"
+        exit 1
+    fi
+
+    EXPECTED_ROWS=$TOTAL_IMAGES
+    log "Dataset: ${TOTAL_IMAGES} images, expecting ${EXPECTED_ROWS} output rows"
+    mysql_exec "UPDATE jobs SET total_images=${TOTAL_IMAGES} WHERE job_id=${JOB_ID};"
+
+    # Stage 2 only: Feature extraction directly from upload
+    run_job "/opt/pipeline/feature_extraction.py" "FeatureExtraction_job${JOB_ID}" \
+        "--jars {{ jdbc_jar }}" "--job-id ${JOB_ID} --input-mode ${INPUT_MODE} --input-path ${EXTRACTION_TARGET} --output-path ${RESULTS_PATH}"
+    if [ $? -ne 0 ]; then
+        log "FATAL: Feature extraction failed"
+        set_status "failed" ", completed_at=NOW(), error_message='Feature extraction stage failed — check ${LOGFILE}'"
+        exit 1
+    fi
+fi
+
+# Stage 3: Validation (both job 1 and user jobs)
+run_job "/opt/pipeline/validate.py" "Validation_job${JOB_ID}" \
+    "" "--job-id ${JOB_ID} --results-path ${RESULTS_PATH} --expected-rows ${EXPECTED_ROWS}"
+if [ $? -ne 0 ]; then
+    log "FATAL: Validation failed"
+    set_status "failed" ", completed_at=NOW(), error_message='Validation failed — check validation_report.json'"
+    exit 1
+fi
+
+TOTAL_ROWS=$(mysql_exec "SELECT COUNT(*) FROM image_results WHERE job_id=${JOB_ID};" | tail -1)
+set_status "complete" ", completed_at=NOW(), total_rows=${TOTAL_ROWS}, results_path='${RESULTS_PATH}'"
+log "Pipeline complete — ${TOTAL_ROWS} rows written"
+exit 0

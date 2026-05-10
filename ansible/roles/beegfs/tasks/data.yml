@@ -1,0 +1,38 @@
+---
+- name: Create BeeGFS data directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  loop:
+    - /mnt/beegfs/data
+    - /mnt/beegfs/results
+    - /mnt/beegfs/spark-logs
+
+- name: Download OctMNIST dataset
+  get_url:
+    url: https://zenodo.org/record/6496656/files/octmnist.npz
+    dest: /mnt/beegfs/data/octmnist.npz
+    timeout: 600
+  async: 3600
+  poll: 0
+  register: octmnist_download
+
+- name: Wait for OctMNIST download
+  async_status:
+    jid: "{{ octmnist_download.ansible_job_id }}"
+  register: job_result
+  until: job_result.finished
+  retries: 120
+  delay: 30
+
+- name: Verify dataset is present
+  stat:
+    path: /mnt/beegfs/data/octmnist.npz
+  register: dataset_stat
+
+- name: Confirm dataset size
+  debug:
+    msg: "OctMNIST dataset: {{ (dataset_stat.stat.size / 1024 / 1024) | round(1) }} MB"

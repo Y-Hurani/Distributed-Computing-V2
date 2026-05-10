@@ -1,0 +1,16 @@
+- name: Create Grafana Loki datasource config
+  copy:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Loki
+          type: loki
+          access: proxy
+          url: http://localhost:{{ loki_port }}
+          isDefault: false
+          editable: true
+    dest: /etc/grafana/provisioning/datasources/loki.yml
+    owner: root
+    group: grafana
+    mode: '0644'
+  become: yes

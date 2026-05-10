@@ -1,0 +1,15 @@
+---
+- name: Install Java
+  dnf:
+    name:
+      - java-11-openjdk
+      - java-11-openjdk-devel
+    state: present
+
+- name: Set JAVA_HOME system-wide
+  copy:
+    dest: /etc/profile.d/java.sh
+    content: |
+      export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+      export PATH=$JAVA_HOME/bin:$PATH
+    mode: '0644'

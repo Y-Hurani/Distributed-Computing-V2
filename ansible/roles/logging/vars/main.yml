@@ -1,0 +1,4 @@
+---
+loki_version: "3.1.0"
+promtail_version: "3.1.0"
+loki_port: 3100

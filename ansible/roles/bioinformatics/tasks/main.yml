@@ -1,0 +1,11 @@
+---
+- name: Install image processing Python dependencies
+  pip:
+    name: "{{ python_packages }}"
+    executable: pip3
+    state: present
+  become: yes
+
+- name: Download OctMNIST dataset (host only)
+  include_tasks: dataset.yml
+  when: inventory_hostname in groups['host']

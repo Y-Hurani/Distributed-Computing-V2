@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+import os
+import mysql.connector
+from mysql.connector import Error
+from flask import request, jsonify, stream_with_context, Response
+import traceback
+import logging
+import csv
+import io
+
+logger = logging.getLogger('pipeline_api')
+
+DB_CONFIG = {
+    'host':     'localhost',
+    'user':     'pipeline_user',
+    'password': '{{ db_password }}',
+    'database': 'image_pipeline',
+}
+
+AUGMENTATION_NAMES = {
+    0: 'Original',        1: 'Horizontal Flip',  2: 'Rotate +15°',
+    3: 'Rotate -15°',     4: 'Brightness',        5: 'Noise',
+    6: 'Blur',            7: 'Sharpen',           8: 'Rotate +45°',
+    9: 'Contrast (CLAHE)',10: 'Zoom',             11: 'Vertical Flip',
+}
+
+
+# Connect to DB please
+def get_db_connection():
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        logger.debug("MySQL connection established")
+        return conn
+    except Error as e:
+        logger.error("MySQL connection failed: %s", e)
+        return None
+
+def register_routes(app):
+
+    # heartbeat api point
+    @app.route('/api/health', methods=['GET'])
+    def health():
+        logger.info("Heartbeat from %s", request.remote_addr)
+        conn = get_db_connection()
+        if conn:
+            conn.close()
+            return jsonify({'status': 'ok', 'database': 'reachable'}), 200
+        return jsonify({'status': 'degraded', 'database': 'unreachable'}), 500
+
+    # Job Submittion
+    @app.route('/api/jobs/submit', methods=['POST'])
+    def submit_job():
+        logger.info("Job submission from %s", request.remote_addr)
+
+        if 'dataset' not in request.files:
+            logger.warning("Submit rejected — no file in request")
+            return jsonify({'error': 'No file provided — use field name "dataset"'}), 400
+
+        f = request.files['dataset']
+        filename = f.filename or ''
+        if not (filename.endswith('.npz') or filename.endswith('.zip')):
+            logger.warning("Submit rejected — wrong extension: %s", filename)
+            return jsonify({'error': 'File must be a .npz or .zip file'}), 400
+
+        from upload_validator import validate_upload, move_to_uploads, cleanup_quarantine
+        ok, error, metadata = validate_upload(f, filename)
+
+        if not ok:
+            logger.warning("Submit rejected — validation failed: %s", error)
+            if metadata:
+                cleanup_quarantine(metadata.get('quarantine_path'))
+            return jsonify({'error': error}), 400
+
+        conn = get_db_connection()
+        if not conn:
+            cleanup_quarantine(metadata['quarantine_path'])
+            return jsonify({'error': 'Database unavailable'}), 500
+
+        cursor = conn.cursor()
+        try:
+            cursor.execute("""
+                INSERT INTO jobs (status, npz_path, total_images)
+                VALUES ('queued', %s, %s)
+            """, ('pending', metadata['total_images']))
+            conn.commit()
+            job_id = cursor.lastrowid
+
+            ext = '.zip' if metadata.get('file_type') == 'zip' else '.npz'
+            final_path = move_to_uploads(metadata['quarantine_path'], job_id, ext)
+            cursor.execute("UPDATE jobs SET npz_path=%s WHERE job_id=%s",
+                           (final_path, job_id))
+            conn.commit()
+
+            logger.info("Job queued — job_id=%d total_images=%d", job_id, metadata['total_images'])
+            return jsonify({
+                'job_id':       job_id,
+                'status':       'queued',
+                'total_images': metadata['total_images'],
+                'message':      'Job ' + str(job_id) + ' queued successfully.',
+            }), 201
+
+        except Exception as e:
+            cleanup_quarantine(metadata.get('quarantine_path'))
+            logger.error("Failed to insert job record: %s", e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # URL submisstion on Flask UI
+    @app.route('/api/jobs/submit-url', methods=['POST'])
+    def submit_job_url():
+        import threading
+        import socket
+        import ipaddress
+        from urllib.parse import urlparse
+
+        data = request.get_json()
+        if not data or 'url' not in data:
+            return jsonify({'error': 'JSON body with "url" field required'}), 400
+
+        url = data['url'].strip()
+        if not url.startswith(('http://', 'https://')):
+            return jsonify({'error': 'URL must start with http:// or https://'}), 400
+        if not (url.endswith('.npz') or url.endswith('.zip')):
+            return jsonify({'error': 'URL must point to a .npz or .zip file'}), 400
+
+        # --- SSRF / Internal IP Protection Check (Security Measure)---
+        try:
+            hostname = urlparse(url).hostname
+            if not hostname:
+                return jsonify({'error': 'Could not parse hostname from URL'}), 400
+            
+            resolved = socket.gethostbyname(hostname)
+            ip = ipaddress.ip_address(resolved)
+            
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return jsonify({'error': 'URL resolves to a private/internal address'}), 400
+        except Exception:
+            return jsonify({'error': 'Could not resolve URL hostname'}), 400
+
+        logger.info("URL job submission from %s — url=%s", request.remote_addr, url)
+
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database unavailable'}), 500
+        cursor = conn.cursor()
+        try:
+            cursor.execute("""
+                INSERT INTO jobs (status, npz_path) VALUES ('validating', %s)
+            """, (url,))
+            conn.commit()
+            job_id = cursor.lastrowid
+        except Exception as e:
+            logger.error("Failed to insert URL job record: %s", e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+        def download_and_validate(job_id, url):
+            import requests, uuid
+            from upload_validator import validate_upload, move_to_uploads, cleanup_quarantine
+            import mysql.connector
+
+            def set_failed(msg):
+                try:
+                    c = mysql.connector.connect(**DB_CONFIG)
+                    cur = c.cursor()
+                    cur.execute(
+                        "UPDATE jobs SET status='failed', completed_at=NOW(), error_message=%s WHERE job_id=%s",
+                        (msg, job_id))
+                    c.commit(); cur.close(); c.close()
+                except Exception as e:
+                    logger.error("Failed to set job %d failed: %s", job_id, e)
+
+            try:
+                logger.info("Downloading dataset for job_id=%d from %s", job_id, url)
+                ext = '.zip' if url.endswith('.zip') else '.npz'
+                quarantine_path = "/mnt/beegfs/quarantine/" + str(uuid.uuid4()) + ext
+
+                os.makedirs('/mnt/beegfs/quarantine', exist_ok=True)
+
+                resp = requests.get(url, stream=True, timeout=300)
+                if resp.status_code != 200:
+                    set_failed("Failed to download URL — HTTP " + str(resp.status_code))
+                    return
+
+                total = 0
+                with open(quarantine_path, 'wb') as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        total += len(chunk)
+                        if total > 500 * 1024 * 1024:
+                            f.close()
+                            os.remove(quarantine_path)
+                            set_failed("Downloaded file exceeds 500MB limit")
+                            return
+                        f.write(chunk)
+
+                logger.info("Downloaded %dMB for job_id=%d", total // 1024 // 1024, job_id)
+
+                class FakeStorage:
+                    def __init__(self, path):
+                        self._path = path
+                        self.filename = os.path.basename(path)
+                    def seek(self, *a): pass
+                    def tell(self): return os.path.getsize(self._path)
+                    def save(self, dest):
+                        import shutil
+                        shutil.copy(self._path, dest)
+
+                ok, error, metadata = validate_upload(FakeStorage(quarantine_path), quarantine_path)
+                os.remove(quarantine_path)
+
+                if not ok:
+                    set_failed("Validation failed: " + str(error))
+                    return
+
+                final_path = move_to_uploads(metadata['quarantine_path'], job_id, ext)
+                c = mysql.connector.connect(**DB_CONFIG)
+                cur = c.cursor()
+                cur.execute("""
+                    UPDATE jobs SET status='queued', npz_path=%s, total_images=%s
+                    WHERE job_id=%s
+                """, (final_path, metadata['total_images'], job_id))
+                c.commit(); cur.close(); c.close()
+                logger.info("URL job_id=%d validated and queued — %d images",
+                            job_id, metadata['total_images'])
+
+            except Exception as e:
+                logger.error("URL download/validate failed for job_id=%d: %s", job_id, e)
+                set_failed("Download or validation error: " + str(e))
+
+        t = threading.Thread(target=download_and_validate, args=(job_id, url), daemon=True)
+        t.start()
+
+        return jsonify({
+            'job_id':  job_id,
+            'status':  'validating',
+            'message': 'Job ' + str(job_id) + ' created. Dataset is being downloaded and validated.',
+        }), 201
+
+    # List Jobs for Flask UI
+    @app.route('/api/jobs', methods=['GET'])
+    def list_jobs():
+        logger.info("Job list requested from %s", request.remote_addr)
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database unavailable'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            cursor.execute("""
+                SELECT job_id, status, submitted_at, started_at, completed_at,
+                       total_images, total_rows, error_message
+                FROM jobs ORDER BY job_id DESC
+            """)
+            rows = cursor.fetchall()
+            for row in rows:
+                for k in ('submitted_at', 'started_at', 'completed_at'):
+                    if row[k]:
+                        row[k] = str(row[k])
+            logger.info("Returning %d jobs", len(rows))
+            return jsonify(rows), 200
+        except Exception as e:
+            logger.error("Job list query failed: %s", e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # Return the details of requested job:
+    @app.route('/api/jobs/<int:job_id>', methods=['GET'])
+    def job_detail(job_id):
+        logger.info("Job detail requested for job_id=%d", job_id)
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database unavailable'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            cursor.execute("SELECT * FROM jobs WHERE job_id=%s", (job_id,))
+            row = cursor.fetchone()
+            if not row:
+                return jsonify({'error': 'job_id ' + str(job_id) + ' not found'}), 404
+            for k in ('submitted_at', 'started_at', 'completed_at'):
+                if row[k]:
+                    row[k] = str(row[k])
+            return jsonify(row), 200
+        except Exception as e:
+            logger.error("Job detail query failed for job_id=%d: %s", job_id, e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # Job results
+    @app.route('/api/jobs/<int:job_id>/results', methods=['GET'])
+    def job_results(job_id):
+        aug_type = request.args.get('aug_type', '')
+        sort_by  = request.args.get('sort_by', 'image_id')
+        try:
+            limit = min(int(request.args.get('limit', 100)), 1000)
+        except ValueError:
+            limit = 100
+
+        allowed_sorts = ['image_id', 'aug_id', 'partition_id', 'processed_at']
+        if sort_by not in allowed_sorts:
+            sort_by = 'image_id'
+
+        logger.info("Job results query — job_id=%d aug='%s' limit=%d", job_id, aug_type, limit)
+
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database unavailable'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            conditions = ['job_id = %s']
+            params     = [job_id]
+            if aug_type:
+                conditions.append('aug_type = %s')
+                params.append(aug_type)
+
+            where = 'WHERE ' + ' AND '.join(conditions)
+            cursor.execute("""
+                SELECT job_id, image_id, aug_id, aug_type,
+                       partition_id, processed_at, feature_vector_length
+                FROM image_results """ + where + """
+                ORDER BY """ + sort_by + """ ASC LIMIT """ + str(limit), params)
+            rows = cursor.fetchall()
+            for row in rows:
+                row['aug_name'] = AUGMENTATION_NAMES.get(row['aug_id'], row['aug_type'])
+            logger.info("Job results returned %d rows for job_id=%d", len(rows), job_id)
+            return jsonify(rows), 200
+        except Exception as e:
+            logger.error("Job results query failed for job_id=%d: %s", job_id, e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # Download job results as CSV
+    @app.route('/api/jobs/<int:job_id>/download', methods=['GET'])
+    def download_results(job_id):
+        logger.info("Download requested for job_id=%d from %s", job_id, request.remote_addr)
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database unavailable'}), 500
+
+        cursor = conn.cursor(dictionary=True)
+        try:
+            cursor.execute("SELECT status, total_rows FROM jobs WHERE job_id=%s", (job_id,))
+            job = cursor.fetchone()
+            if not job:
+                return jsonify({'error': 'job_id ' + str(job_id) + ' not found'}), 404
+            if job['status'] != 'complete':
+                return jsonify({'error': 'Job ' + str(job_id) + ' is not complete (status: ' + job['status'] + ')'}), 400
+        finally:
+            cursor.close()
+
+        def generate():
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT job_id, image_id, aug_id, aug_type,
+                       partition_id, processed_at, feature_vector_length
+                FROM image_results WHERE job_id=%s ORDER BY image_id, aug_id
+            """, (job_id,))
+
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow(['job_id', 'image_id', 'aug_id', 'aug_type',
+                             'partition_id', 'processed_at', 'feature_vector_length'])
+            yield output.getvalue()
+            output.seek(0); output.truncate()
+
+            while True:
+                rows = cur.fetchmany(1000)
+                if not rows:
+                    break
+                for row in rows:
+                    writer.writerow(row)
+                yield output.getvalue()
+                output.seek(0); output.truncate()
+
+            cur.close()
+            conn.close()
+
+        logger.info("Streaming CSV download for job_id=%d", job_id)
+        return Response(
+            stream_with_context(generate()),
+            mimetype='text/csv',
+            headers={'Content-Disposition': 'attachment; filename=job_' + str(job_id) + '_results.csv'}
+        )
+
+    # Flask UI: Browse the jobs
+    @app.route('/api/results', methods=['GET'])
+    def results():
+        image_id = request.args.get('image_id', '')
+        aug_type = request.args.get('aug_type', '')
+        job_id   = request.args.get('job_id', '')
+        sort_by  = request.args.get('sort_by', 'image_id')
+        try:
+            limit = min(int(request.args.get('limit', 100)), 1000)
+        except ValueError:
+            limit = 100
+
+        allowed_sorts = ['processed_at', 'image_id', 'aug_id', 'partition_id']
+        if sort_by not in allowed_sorts:
+            sort_by = 'image_id'
+
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database connection failed'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            conditions, params = [], []
+            if image_id:
+                conditions.append('image_id = %s'); params.append(image_id)
+            if aug_type:
+                conditions.append('aug_type = %s'); params.append(aug_type)
+            if job_id:
+                conditions.append('job_id = %s'); params.append(job_id)
+
+            where = ('WHERE ' + ' AND '.join(conditions)) if conditions else ''
+            cursor.execute("""
+                SELECT job_id, image_id, aug_id, aug_type,
+                       partition_id, processed_at, feature_vector_length
+                FROM image_results """ + where + """
+                ORDER BY """ + sort_by + """ ASC LIMIT """ + str(limit), params)
+            rows = cursor.fetchall()
+            for row in rows:
+                row['aug_name'] = AUGMENTATION_NAMES.get(row['aug_id'], row['aug_type'])
+            logger.info("Results query returned %d rows", len(rows))
+            return jsonify(rows), 200
+        except Exception as e:
+            logger.error("Results query failed: %s", e)
+            logger.error(traceback.format_exc())
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+
+    @app.route('/api/image/<int:image_id>/pixels', methods=['GET'])
+    def image_pixels(image_id):
+        job_id = int(request.args.get('job_id', 1))
+        logger.info("Pixel data requested for image_id=%d job_id=%d", image_id, job_id)
+
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database unavailable'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            cursor.execute("SELECT npz_path FROM jobs WHERE job_id=%s", (job_id,))
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+            conn.close()
+
+        if not row:
+            return jsonify({'error': 'job_id ' + str(job_id) + ' not found'}), 404
+
+        npz_path = row['npz_path']
+        if not os.path.exists(npz_path):
+            return jsonify({'error': 'Source dataset file not found on server'}), 404
+
+        try:
+            import numpy as np
+            data = np.load(npz_path, allow_pickle=False)
+
+            # Find image array by shape heuristic — 3D or 4D numeric array
+            image_key = None
+            for key in data.files:
+                arr = data[key]
+                if arr.ndim in (3, 4) and np.issubdtype(arr.dtype, np.number):
+                    image_key = key
+                    break
+
+            if image_key is None:
+                return jsonify({'error': 'No valid image array found in dataset'}), 500
+
+            images = data[image_key]
+            if image_id < 0 or image_id >= len(images):
+                return jsonify({'error': 'image_id ' + str(image_id) + ' out of range'}), 404
+
+            img = images[image_id]
+            if img.ndim == 3:
+                img = img.mean(axis=-1)
+            img = img.astype('float32')
+            if img.max() > 0:
+                img = img / img.max() * 255
+            img = img.astype('uint8')
+
+            return jsonify({
+                'image_id': image_id,
+                'job_id':   job_id,
+                'width':    int(img.shape[1]),
+                'height':   int(img.shape[0]),
+                'pixels':   img.flatten().tolist(),
+            }), 200
+
+        except Exception as e:
+            logger.error("Pixel extraction failed for image_id=%d: %s", image_id, e)
+            return jsonify({'error': str(e)}), 500
+
+
+    @app.route('/api/image/<int:image_id>', methods=['GET'])
+    def image_detail(image_id):
+        job_id = request.args.get('job_id', 1)
+        logger.info("Image detail — image_id=%d job_id=%s", image_id, job_id)
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database connection failed'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            cursor.execute("""
+                SELECT job_id, image_id, aug_id, aug_type,
+                       partition_id, processed_at, feature_vector_length
+                FROM image_results WHERE image_id=%s AND job_id=%s
+                ORDER BY aug_id ASC
+            """, (image_id, job_id))
+            rows = cursor.fetchall()
+            if not rows:
+                return jsonify({'error': 'image_id ' + str(image_id) + ' not found in job ' + str(job_id)}), 404
+            for row in rows:
+                row['aug_name'] = AUGMENTATION_NAMES.get(row['aug_id'], row['aug_type'])
+            return jsonify({
+                'image_id': image_id,
+                'job_id':   int(job_id),
+                'augmentations_present': len(rows),
+                'rows': rows,
+            }), 200
+        except Exception as e:
+            logger.error("Image detail failed: %s", e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # Get augmentations (This is for testing)
+    @app.route('/api/augmentations', methods=['GET'])
+    def augmentations():
+        job_id = request.args.get('job_id', '')
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database connection failed'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            where  = 'WHERE job_id=%s' if job_id else ''
+            params = (job_id,) if job_id else ()
+            cursor.execute("""
+                SELECT aug_id, aug_type, COUNT(DISTINCT image_id) AS image_count
+                FROM image_results """ + where + """
+                GROUP BY aug_id, aug_type ORDER BY aug_id ASC
+            """, params)
+            rows = cursor.fetchall()
+            for row in rows:
+                row['aug_name'] = AUGMENTATION_NAMES.get(row['aug_id'], row['aug_type'])
+            return jsonify(rows), 200
+        except Exception as e:
+            logger.error("Augmentations query failed: %s", e)
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # Get statistical information
+    @app.route('/api/stats', methods=['GET'])
+    def stats():
+        job_id = request.args.get('job_id', '')
+        logger.info("Stats requested from %s job_id='%s'", request.remote_addr, job_id)
+        conn = get_db_connection()
+        if not conn:
+            return jsonify({'error': 'Database connection failed'}), 500
+        cursor = conn.cursor(dictionary=True)
+        try:
+            where  = 'WHERE job_id=%s' if job_id else ''
+            params = (job_id,) if job_id else ()
+
+            cursor.execute("""
+                SELECT COUNT(*) AS total_rows,
+                       COUNT(DISTINCT image_id) AS total_images,
+                       COUNT(DISTINCT partition_id) AS total_partitions,
+                       COUNT(DISTINCT aug_id) AS total_aug_types,
+                       SUM(CASE WHEN feature_vector_length=0 THEN 1 ELSE 0 END) AS null_feature_rows,
+                       MIN(processed_at) AS first_processed,
+                       MAX(processed_at) AS last_processed
+                FROM image_results """ + where, params)
+            summary = cursor.fetchone()
+
+            cursor.execute("""
+                SELECT aug_id, aug_type, COUNT(DISTINCT image_id) AS image_count
+                FROM image_results """ + where + """
+                GROUP BY aug_id, aug_type ORDER BY aug_id ASC
+            """, params)
+            aug_coverage = cursor.fetchall()
+            for row in aug_coverage:
+                row['aug_name'] = AUGMENTATION_NAMES.get(row['aug_id'], row['aug_type'])
+
+            cursor.execute("""
+                SELECT partition_id,
+                       COUNT(*) AS rows_processed,
+                       COUNT(DISTINCT image_id) AS images_processed,
+                       MIN(processed_at) AS started_at,
+                       MAX(processed_at) AS finished_at
+                FROM image_results """ + where + """
+                GROUP BY partition_id ORDER BY partition_id ASC
+            """, params)
+            partition_stats = cursor.fetchall()
+
+            return jsonify({
+                'summary':              summary,
+                'augmentation_coverage': aug_coverage,
+                'partition_stats':      partition_stats,
+            }), 200
+        except Exception as e:
+            logger.error("Stats query failed: %s", e)
+            logger.error(traceback.format_exc())
+            return jsonify({'error': str(e)}), 500
+        finally:
+            cursor.close()
+            conn.close()
+
+    # API documentation!
+    @app.route('/api/docs', methods=['GET'])
+    def docs():
+        return jsonify({
+            'api': 'Image Feature Extraction Pipeline API',
+            'version': '3.0',
+            'description': 'REST API for the distributed image feature extraction pipeline.',
+            'endpoints': {
+                'GET  /api/health':                 {'description': 'API and database health check'},
+                'GET  /api/jobs':                   {'description': 'List all jobs'},
+                'POST /api/jobs/submit':            {'description': 'Submit a .npz or .zip dataset', 'body': 'multipart/form-data, field: dataset (max 500MB)'},
+                'POST /api/jobs/submit-url':        {'description': 'Submit a .npz dataset URL for background download', 'body': 'JSON {url: "https://...npz"}'},
+                'GET  /api/jobs/<job_id>':          {'description': 'Full detail for a single job'},
+                'GET  /api/jobs/<job_id>/results':  {'description': 'Paginated results for a job', 'params': {'aug_type': 'e.g. blur', 'sort_by': 'image_id|aug_id|partition_id|processed_at', 'limit': '1-1000'}},
+                'GET  /api/jobs/<job_id>/download': {'description': 'Stream full results CSV for a completed job'},
+                'GET  /api/results':                {'description': 'Query across all jobs', 'params': {'image_id': 'int', 'aug_type': 'string', 'job_id': 'int', 'sort_by': 'string', 'limit': '1-1000'}},
+                'GET  /api/image/<image_id>':       {'description': 'All augmentation rows for one image', 'params': {'job_id': 'int (default 1)'}},
+                'GET  /api/image/<image_id>/pixels':{'description': 'Raw pixel array for canvas rendering', 'params': {'job_id': 'int (default 1)'}},
+                'GET  /api/augmentations':          {'description': 'Augmentation coverage counts', 'params': {'job_id': 'int (optional)'}},
+                'GET  /api/stats':                  {'description': 'Pipeline statistics', 'params': {'job_id': 'int (optional)'}},
+                'GET  /api/docs':                   {'description': 'This documentation'},
+            },
+            'augmentation_ids': AUGMENTATION_NAMES,
+        }), 200
+

@@ -1,0 +1,33 @@
+---
+- name: Create databases directory
+  file:
+    path: /opt/databases
+    state: directory
+    mode: '0755'
+
+- name: Check if pdb70 database exists
+  shell: test -f /opt/databases/pdb70_a3m.ffdata
+  register: pdb70_exists
+  changed_when: false
+  ignore_errors: yes
+
+- name: Download and extract pdb70 database
+  shell: |
+    cd /opt/databases
+    wget https://wwwuser.gwdg.de/~compbiol/data/hhsuite/databases/hhsuite_dbs/pdb70_from_mmcif_latest.tar.gz
+    tar -xzf pdb70_from_mmcif_latest.tar.gz
+    rm pdb70_from_mmcif_latest.tar.gz
+  async: 21600  # 6 hours
+  poll: 60
+  when: pdb70_exists.rc != 0
+  register: pdb70_download
+
+- name: Set pdb70 database permissions and ownership
+  file:
+    path: /opt/databases
+    state: directory
+    mode: '0755'
+    owner: almalinux
+    group: almalinux
+    recurse: yes
+  when: pdb70_download.changed or pdb70_exists.rc != 0

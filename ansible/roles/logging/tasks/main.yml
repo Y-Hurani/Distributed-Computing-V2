@@ -1,0 +1,7 @@
+---
+- name: Include Loki setup (host only)
+  include_tasks: loki.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include Promtail setup (all nodes)
+  include_tasks: promtail.yml

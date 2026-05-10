@@ -1,0 +1,61 @@
+---
+- name: Create pipeline directory
+  file:
+    path: /opt/pipeline
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Deploy feature extraction PySpark job
+  template:
+    src: feature_extraction.py.j2
+    dest: /opt/pipeline/feature_extraction.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+
+- name: Deploy validation PySpark job
+  template:
+    src: validate.py.j2
+    dest: /opt/pipeline/validate.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+- name: Create pipeline log directory
+  file:
+    path: /var/log/pipeline
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Deploy pipeline runner script
+  template:
+    src: run_pipeline.sh.j2
+    dest: /opt/pipeline/run_pipeline.sh
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+- name: Deploy serialization script
+  template:
+    src: serialize.py.j2
+    dest: /opt/pipeline/serialize.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+- name: Create serialized data directory on BeeGFS
+  file:
+    path: /mnt/beegfs/data/serialized
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes

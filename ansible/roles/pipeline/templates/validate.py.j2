@@ -1,0 +1,133 @@
+{% raw %}
+#!/usr/bin/env python3
+"""
+Validation PySpark job — Stage 3.
+Accepts job_id, results_path, expected_rows as CLI args.
+"""
+
+import argparse
+import json
+import os
+import glob
+import sys
+from datetime import datetime
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+TEXTFILE_DIR = "/var/lib/node_exporter/textfile_collector"
+
+
+def write_prom_metrics(job_id, metrics):
+    os.makedirs(TEXTFILE_DIR, exist_ok=True)
+    path  = os.path.join(TEXTFILE_DIR, "pipeline_validation_job%d.prom" % job_id)
+    lines = [
+        "# HELP pipeline_validation Pipeline validation metrics per job",
+        "# TYPE pipeline_validation gauge",
+    ]
+    for key, value in metrics.items():
+        lines.append('pipeline_validation{job_id="%d",check="%s"} %s' % (job_id, key, value))
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    print("[job=%d] Prometheus metrics written to %s" % (job_id, path))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--job-id',        required=True, type=int)
+    parser.add_argument('--results-path',  required=True)
+    parser.add_argument('--expected-rows', required=True, type=int)
+    args = parser.parse_args()
+
+    spark = SparkSession.builder \
+        .appName("Validation_job%d" % args.job_id) \
+        .getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+
+    # Aggregate per-partition validation shards
+    shard_paths = glob.glob(os.path.join(args.results_path, "validation_part_*.json"))
+    shards = []
+    for path in shard_paths:
+        with open(path) as f:
+            shards.append(json.load(f))
+
+    partitions_total    = len(shards)
+    partitions_failed   = sum(1 for s in shards if not s["passed"])
+    total_null_features = sum(s["null_features"] for s in shards)
+    total_duplicate_ids = sum(s["duplicate_image_ids"] for s in shards)
+
+    # Global invariants via Spark
+    df = spark.read.option("header", True).csv(
+        os.path.join(args.results_path, "part_*.csv")
+    )
+    df = df.withColumn("image_id", df["image_id"].cast("int")) \
+           .withColumn("aug_id",   df["aug_id"].cast("int"))
+
+    total_rows = df.count()
+
+    failures = []
+
+    if total_rows != args.expected_rows:
+        failures.append("row_count_mismatch: got %d, expected %d" % (total_rows, args.expected_rows))
+    if total_null_features > 0:
+        failures.append("null_features: %d" % total_null_features)
+    if total_duplicate_ids > 0:
+        failures.append("duplicate_image_ids: %d" % total_duplicate_ids)
+    if partitions_failed > 0:
+        failures.append("partitions_failed: %d/%d" % (partitions_failed, partitions_total))
+
+    # Aug coverage check — job 1 only (OctMNIST benchmark with 12 augmentations)
+    if args.job_id == 1:
+        aug_counts = df.groupBy("image_id").count().agg(
+            F.min("count").alias("min_augs"),
+            F.max("count").alias("max_augs")
+        ).collect()[0]
+        aug_ok = (aug_counts["min_augs"] == 12 and aug_counts["max_augs"] == 12)
+        if not aug_ok:
+            failures.append("augmentation_coverage: min=%s max=%s" % (
+                aug_counts["min_augs"], aug_counts["max_augs"]))
+    else:
+        aug_ok = True
+
+    passed = len(failures) == 0
+
+    report = {
+        'job_id':               args.job_id,
+        'timestamp':            datetime.utcnow().isoformat(),
+        'passed':               passed,
+        'failures':             failures,
+        'total_rows':           total_rows,
+        'expected_rows':        args.expected_rows,
+        'partitions_total':     partitions_total,
+        'partitions_failed':    partitions_failed,
+        'total_null_features':  total_null_features,
+        'total_duplicate_ids':  total_duplicate_ids,
+        'augmentation_coverage_ok': aug_ok,
+    }
+
+    report_path = os.path.join(args.results_path, "validation_report.json")
+    with open(report_path, 'w') as f:
+        json.dump(report, f, indent=2)
+    print("[job=%d] Validation report written to %s" % (args.job_id, report_path))
+    print(json.dumps(report, indent=2))
+
+    write_prom_metrics(args.job_id, {
+        'overall_pass':      int(passed),
+        'total_rows':        total_rows,
+        'partitions_failed': partitions_failed,
+        'null_features':     total_null_features,
+        'failures_count':    len(failures),
+    })
+
+    spark.stop()
+
+    if not passed:
+        print("[job=%d] VALIDATION FAILED: %s" % (args.job_id, failures))
+        sys.exit(1)
+
+    print("[job=%d] VALIDATION PASSED" % args.job_id)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+{% endraw %}

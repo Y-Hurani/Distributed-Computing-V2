@@ -1,0 +1,83 @@
+---
+- name: Install Flask and MySQL connector
+  pip:
+    name:
+      - flask
+      - mysql-connector-python
+    executable: pip3
+
+- name: Create API application directory
+  file:
+    path: /opt/api
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+
+- name: Deploy Flask application from template
+  template:
+    src: flask_ui.py.j2
+    dest: /opt/api/flask_ui.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  vars:
+    flask_port: 5000
+    db_user: pipeline_user
+    db_password: "123"
+    db_name: protein_pipeline
+
+- name: Create Flask systemd service
+  copy:
+    content: |
+      [Unit]
+      Description=Protein Results Flask UI
+      After=network.target mysqld.service
+
+      [Service]
+      Type=simple
+      User=almalinux
+      WorkingDirectory=/opt/api
+      ExecStart=/usr/bin/python3 /opt/api/flask_ui.py
+      Environment="HADOOP_HOME=/opt/hadoop"
+      Environment="PATH=/opt/hadoop/bin:/usr/local/bin:/usr/bin:/bin"
+      Environment="JAVA_HOME=/usr/lib/jvm/jre-11-openjdk"
+      Restart=always
+      RestartSec=10
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+    dest: /etc/systemd/system/flask-ui.service
+    mode: '0644'
+  notify: systemd daemon reload
+
+- name: Enable and start Flask UI service
+  systemd:
+    name: flask-ui
+    enabled: yes
+    state: started
+
+- name: Wait for Flask app to be ready
+  wait_for:
+    port: 5000
+    delay: 2
+    timeout: 10
+
+- name: Verify Flask app is running
+  uri:
+    url: "http://localhost:5000/"
+    method: GET
+    status_code: 200
+  register: flask_check
+  retries: 3
+  delay: 2
+
+- name: Display Flask deployment info
+  debug:
+    msg:
+      - "✅ Flask UI deployed successfully!"
+      - "Service: flask-ui"
+      - "Location: /opt/api/flask_ui.py"
+      - "Port: 5000"

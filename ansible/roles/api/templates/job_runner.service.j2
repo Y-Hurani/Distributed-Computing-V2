@@ -1,0 +1,15 @@
+[Unit]
+Description=Pipeline Job Runner Daemon
+After=network.target mysqld.service flask-ui.service
+
+[Service]
+Type=simple
+User=almalinux
+ExecStart=/usr/bin/python3 /opt/api/job_runner.py
+Restart=always
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

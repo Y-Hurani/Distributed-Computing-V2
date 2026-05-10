@@ -1,0 +1,16 @@
+[Unit]
+Description=Apache Spark Master
+After=network.target
+
+[Service]
+Type=forking
+User=almalinux
+Group=almalinux
+ExecStart={{ spark_install_dir }}/sbin/start-master.sh
+ExecStop={{ spark_install_dir }}/sbin/stop-master.sh
+Environment=JAVA_HOME=/usr/lib/jvm/java-11-openjdk
+Environment=SPARK_HOME={{ spark_install_dir }}
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

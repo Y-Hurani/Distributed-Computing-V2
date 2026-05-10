@@ -1,0 +1,115 @@
+---
+- name: Install BeeGFS exporter dependencies
+  pip:
+    name: prometheus-client
+    executable: pip3
+  become: yes
+
+- name: Deploy BeeGFS Prometheus exporter script
+  copy:
+    dest: /opt/exporters/beegfs_exporter.py
+    mode: '0755'
+    owner: root
+    content: |
+      #!/usr/bin/env python3
+      import subprocess, time, os, re
+      from prometheus_client import start_http_server, Gauge
+
+      STORAGE_GAUGE = Gauge('beegfs_storage_online', 'BeeGFS storage node online', ['node'])
+      META_GAUGE    = Gauge('beegfs_meta_online',    'BeeGFS meta node online',    ['node'])
+      STORAGE_FREE  = Gauge('beegfs_storage_free_bytes',  'BeeGFS storage target free bytes',  ['target'])
+      STORAGE_TOTAL = Gauge('beegfs_storage_total_bytes', 'BeeGFS storage target total bytes', ['target'])
+
+      def parse_size(s):
+          m = re.match(r'([\d.]+)(TiB|GiB|MiB|KiB)', s)
+          if not m:
+              return None
+          val, unit = float(m.group(1)), m.group(2)
+          return int(val * {'KiB': 1024, 'MiB': 1024**2, 'GiB': 1024**3, 'TiB': 1024**4}[unit])
+
+      def collect():
+          try:
+              out = subprocess.check_output(
+                  ['beegfs-ctl', '--listnodes', '--nodetype=storage'],
+                  stderr=subprocess.DEVNULL, text=True)
+              for line in out.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  node = line.split()[0]
+                  STORAGE_GAUGE.labels(node=node).set(1)
+          except Exception:
+              pass
+
+          try:
+              out = subprocess.check_output(
+                  ['beegfs-ctl', '--listnodes', '--nodetype=meta'],
+                  stderr=subprocess.DEVNULL, text=True)
+              for line in out.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  node = line.split()[0]
+                  META_GAUGE.labels(node=node).set(1)
+          except Exception:
+              pass
+
+          try:
+              out = subprocess.check_output(
+                  ['beegfs-ctl', '--listtargets', '--nodetype=storage', '--spaceinfo'],
+                  stderr=subprocess.DEVNULL, text=True)
+              for line in out.splitlines():
+                  parts = line.split()
+                  # Header/separator lines: skip if first col is not a number
+                  if len(parts) < 3 or not parts[0].isdigit():
+                      continue
+                  target_id = parts[0]
+                  total = parse_size(parts[1])
+                  free  = parse_size(parts[2])
+                  if total is not None:
+                      STORAGE_TOTAL.labels(target=target_id).set(total)
+                  if free is not None:
+                      STORAGE_FREE.labels(target=target_id).set(free)
+          except Exception:
+              pass
+
+      if __name__ == '__main__':
+          port = int(os.environ.get('BEEGFS_EXPORTER_PORT', 9901))
+          start_http_server(port)
+          while True:
+              collect()
+              time.sleep(15)
+  become: yes
+
+- name: Create BeeGFS exporter systemd service
+  copy:
+    dest: /etc/systemd/system/beegfs-exporter.service
+    mode: '0644'
+    owner: root
+    group: root
+    content: |
+      [Unit]
+      Description=BeeGFS Prometheus Exporter
+      After=network.target beegfs-client.service
+
+      [Service]
+      Type=simple
+      User=root
+      ExecStart=/usr/bin/python3 /opt/exporters/beegfs_exporter.py
+      Restart=always
+      RestartSec=10
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: systemd daemon reload
+  become: yes
+
+- name: Enable and restart BeeGFS exporter
+  systemd:
+    name: beegfs-exporter
+    enabled: yes
+    state: restarted
+    daemon_reload: yes
+  become: yes

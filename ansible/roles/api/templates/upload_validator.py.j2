@@ -1,0 +1,185 @@
+{% raw %}
+#!/usr/bin/env python3
+import os
+import uuid
+import logging
+import zipfile
+import numpy as np
+
+logger = logging.getLogger('pipeline_api')
+QUARANTINE_DIR = '/mnt/beegfs/quarantine'
+UPLOAD_DIR     = '/mnt/beegfs/uploads'
+MAX_BYTES      = 500 * 1024 * 1024  # 500MB
+MAX_IMAGES     = 500000
+MIN_IMAGES     = 1
+ZIP_BOMB_RATIO = 100
+VALID_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp'}
+def validate_upload(file_storage, filename):
+    """
+    Validate a werkzeug FileStorage .npz or .zip upload.
+    Returns (ok, error_message, metadata_dict)
+    metadata_dict contains: quarantine_path, total_images, file_type
+    """
+    os.makedirs(QUARANTINE_DIR, exist_ok=True)
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+    # File size check
+    file_storage.seek(0, 2)
+    file_size = file_storage.tell()
+    file_storage.seek(0)
+    logger.info("Upload received — size=%.2fMB filename=%s", file_size / 1024 / 1024, filename)
+
+    if file_size > MAX_BYTES:
+        logger.warning("Upload rejected — size %.2fMB exceeds 500MB limit", file_size / 1024 / 1024)
+        return False, "File too large: {:.1f}MB — maximum is 500MB".format(file_size / 1024 / 1024), None
+
+    if file_size == 0:
+        logger.warning("Upload rejected — empty file")
+        return False, "File is empty", None
+
+    # Determine type from filename extension (because user experience, although zip is terrible)
+    lower = filename.lower()
+    if lower.endswith('.zip'):
+        file_type = 'zip'
+        ext = '.zip'
+    elif lower.endswith('.npz'):
+        file_type = 'npz'
+        ext = '.npz'
+    else:
+        return False, "File must be a .zip or .npz file", None
+
+    #  write to quarantine with uuid name
+    quarantine_path = os.path.join(QUARANTINE_DIR, "{}{}".format(uuid.uuid4(), ext))
+    try:
+        file_storage.save(quarantine_path)
+        logger.info("Saved to quarantine: %s", quarantine_path)
+    except Exception as e:
+        logger.error("Failed to save upload to quarantine: %s", e)
+        return False, "Failed to save uploaded file", None
+
+    try:
+        if file_type == 'zip':
+            return _validate_zip(quarantine_path, file_size)
+        else:
+            return _validate_npz(quarantine_path, file_size)
+
+    except Exception as e:
+        logger.error("Unexpected validation error: %s", e)
+        return False, "Validation error: {}".format(e), None
+    finally:
+        pass
+
+
+def _validate_zip(quarantine_path, compressed_size):
+    # Check for a zip bomb, not on my watch
+    try:
+        with zipfile.ZipFile(quarantine_path, 'r') as zf:
+            uncompressed_size = sum(info.file_size for info in zf.infolist())
+            all_names = zf.namelist()
+    except zipfile.BadZipFile:
+        logger.warning("Upload rejected — not a valid zip file")
+        return False, "File is not a valid .zip file", None
+
+    if compressed_size > 0 and uncompressed_size / compressed_size > ZIP_BOMB_RATIO:
+        logger.warning("Upload rejected — zip bomb ratio %.1f:1", uncompressed_size / compressed_size)
+        return False, "File rejected: suspicious compression ratio ({}:1)".format(
+            uncompressed_size // compressed_size), None
+
+    image_files = [
+        n for n in all_names
+        if os.path.splitext(n.lower())[1] in VALID_IMAGE_EXTENSIONS
+        and not os.path.basename(n).startswith('.')
+        and '__MACOSX' not in n
+    ]
+
+    N = len(image_files)
+    logger.info("Zip contains %d image files", N)
+
+    if N < MIN_IMAGES:
+        logger.warning("Upload rejected — no valid image files found in zip")
+        return False, "Zip contains no valid image files — supported formats: jpg, jpeg, png, tiff, bmp", None
+
+    if N > MAX_IMAGES:
+        logger.warning("Upload rejected — image count %d exceeds limit %d", N, MAX_IMAGES)
+        return False, "Zip contains too many images: {} — maximum is {}".format(N, MAX_IMAGES), None
+
+    logger.info("Zip validated — %d images", N)
+    metadata = {
+        'quarantine_path': quarantine_path,
+        'total_images': N,
+        'file_type': 'zip',
+    }
+    return True, None, metadata
+
+
+def _validate_npz(quarantine_path, compressed_size):
+    try:
+        with zipfile.ZipFile(quarantine_path, 'r') as zf:
+            uncompressed_size = sum(info.file_size for info in zf.infolist())
+    except zipfile.BadZipFile:
+        logger.warning("Upload rejected — not a valid npz file")
+        return False, "File is not a valid .npz file", None
+
+    if compressed_size > 0 and uncompressed_size / compressed_size > ZIP_BOMB_RATIO:
+        logger.warning("Upload rejected — zip bomb ratio %.1f:1", uncompressed_size / compressed_size)
+        return False, "File rejected: suspicious compression ratio ({}:1)".format(
+            uncompressed_size // compressed_size), None
+
+    try:
+        data = np.load(quarantine_path, allow_pickle=False)
+    except Exception as e:
+        logger.warning("Upload rejected — np.load failed: %s", e)
+        return False, "File could not be loaded as .npz: {}".format(e), None
+
+    # Find image array by shape (3D  numeric array)
+    image_key = None
+    for key in data.files:
+        arr = data[key]
+        if arr.ndim in (3, 4) and np.issubdtype(arr.dtype, np.number):
+            image_key = key
+            break
+
+    if image_key is None:
+        logger.warning("Upload rejected — no valid image array found in npz, keys: %s", data.files)
+        return False, "No valid image array found in .npz — expected a 3D (N,H,W) or 4D (N,H,W,C) numeric array", None
+
+    images = data[image_key]
+    N = images.shape[0]
+    logger.info("npz image array '%s' shape=%s dtype=%s", image_key, images.shape, images.dtype)
+
+    # Bounds
+    if N < MIN_IMAGES or N > MAX_IMAGES:
+        logger.warning("Upload rejected — image count %d out of bounds", N)
+        return False, "Dataset must contain between {} and {} images — got {}".format(
+            MIN_IMAGES, MAX_IMAGES, N), None
+
+    logger.info("npz validated — %d images", N)
+    metadata = {
+        'quarantine_path': quarantine_path,
+        'total_images': N,
+        'file_type': 'npz',
+        'image_key': image_key,
+    }
+    return True, None, metadata
+
+
+def move_to_uploads(quarantine_path, job_id, ext='.npz'):
+    """Move validated file from quarantine to permanent upload location."""
+    job_upload_dir = os.path.join(UPLOAD_DIR, str(job_id))
+    os.makedirs(job_upload_dir, exist_ok=True)
+    final_name = 'input{}'.format(ext)
+    final_path = os.path.join(job_upload_dir, final_name)
+    os.rename(quarantine_path, final_path)
+    logger.info("Moved validated upload to %s", final_path)
+    return final_path
+
+
+def cleanup_quarantine(quarantine_path):
+    """Delete quarantine file on validation failure."""
+    try:
+        if quarantine_path and os.path.exists(quarantine_path):
+            os.remove(quarantine_path)
+            logger.info("Cleaned up quarantine file: %s", quarantine_path)
+    except Exception as e:
+        logger.error("Failed to clean up quarantine file %s: %s", quarantine_path, e)
+{% endraw %}

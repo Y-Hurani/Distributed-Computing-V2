@@ -1,0 +1,28 @@
+---
+- name: Deploy preprocessing PySpark job
+  template:
+    src: /home/almalinux/CW2/ansible/roles/pipeline/templates/preprocess.py.j2
+    dest: /opt/pipeline/preprocess.py
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Submit preprocessing PySpark job
+  shell: |
+    /opt/spark/bin/spark-submit \
+      --master spark://10.134.12.77:{{ spark_master_port }} \
+      --deploy-mode client \
+      --driver-memory {{ spark_driver_memory }} \
+      --executor-cores {{ spark_executor_cores }} \
+      --executor-memory {{ spark_executor_memory }} \
+      --conf spark.driver.host={{ groups['host'][0] }} \
+      --conf spark.driver.bindAddress=0.0.0.0 \
+      /opt/pipeline/preprocess.py
+  become: yes
+  become_user: almalinux
+  register: preprocess_output
+
+- name: Print preprocessing job output
+  debug:
+    var: preprocess_output.stdout_lines

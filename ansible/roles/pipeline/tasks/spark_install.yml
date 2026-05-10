@@ -1,0 +1,86 @@
+---
+- name: Check if Spark is already installed
+  stat:
+    path: "{{ spark_install_dir }}/bin/spark-submit"
+  register: spark_binary
+
+- name: Check if Spark tarball already downloaded
+  stat:
+    path: /tmp/spark-{{ spark_version }}.tgz
+  register: spark_tarball
+
+- name: Check if Spark is already installed
+  stat:
+    path: "{{ spark_install_dir }}/bin/spark-submit"
+  register: spark_binary
+
+- name: Copy Spark tarball from provisioner to node
+  copy:
+    src: "/tmp/spark-{{ spark_version }}.tgz"
+    dest: "/tmp/spark-{{ spark_version }}.tgz"
+    mode: '0644'
+  when: not spark_binary.stat.exists
+  become: yes
+
+- name: Extract Spark
+  unarchive:
+    src: /tmp/spark-{{ spark_version }}.tgz
+    dest: /opt/
+    remote_src: yes
+    creates: /opt/spark-{{ spark_version }}-bin-hadoop3
+  when: not spark_binary.stat.exists
+
+- name: Remove existing /opt/spark directory if not a symlink
+  file:
+    path: "{{ spark_install_dir }}"
+    state: absent
+  when: not spark_binary.stat.exists
+  become: yes
+
+- name: Symlink Spark to {{ spark_install_dir }}
+  file:
+    src: /opt/spark-{{ spark_version }}-bin-hadoop3
+    dest: "{{ spark_install_dir }}"
+    state: link
+    force: yes
+  when: not spark_binary.stat.exists
+  become: yes
+
+- name: Set SPARK_HOME in profile
+  copy:
+    dest: /etc/profile.d/spark.sh
+    content: |
+      export SPARK_HOME={{ spark_install_dir }}
+      export PATH=$SPARK_HOME/bin:$PATH
+    mode: '0644'
+  become: yes
+
+- name: Create Spark log directory on BeeGFS
+  file:
+    path: "{{ spark_log_dir }}"
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+  when: inventory_hostname in groups['host']
+
+- name: Create Spark results directory on BeeGFS
+  file:
+    path: "{{ spark_results_dir }}"
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+  when: inventory_hostname in groups['host']
+
+- name: Set spark-logs permissions on BeeGFS (host only)
+  file:
+    path: "{{ spark_log_dir }}"
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0777'
+  become: yes
+  when: inventory_hostname in groups['host']

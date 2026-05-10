@@ -1,0 +1,22 @@
+---
+spark_version: 3.5.1
+spark_install_dir: /opt/spark
+spark_log_dir: /mnt/beegfs/spark-logs
+spark_results_dir: /mnt/beegfs/results
+spark_data_dir: /mnt/beegfs/data
+spark_master_port: 7077
+spark_master_ui_port: 8080
+spark_worker_ui_port: 8081
+spark_worker_cores: 3
+spark_worker_memory: 26g
+spark_executor_cores: 3
+spark_executor_memory: 26g
+spark_driver_memory: 8g
+jdbc_jar: /opt/spark/jars/mysql-connector-j-8.0.33.jar
+db_host: "{{ groups['host'][0] }}"
+db_port: 3306
+db_name: image_pipeline
+db_user: pipeline_user
+db_password: "{{ vault_db_password }}"
+dataset_path: /mnt/beegfs/data/octmnist.npz
+job_script_path: /opt/pipeline/feature_extraction.py

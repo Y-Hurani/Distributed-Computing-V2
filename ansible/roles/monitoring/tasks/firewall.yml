@@ -1,0 +1,14 @@
+---
+- name: Open monitoring firewall ports
+  firewalld:
+    port: "{{ item }}/tcp"
+    permanent: yes
+    state: enabled
+    immediate: yes
+  loop:
+    - "{{ prometheus_port }}"
+    - "{{ grafana_port }}"
+    - "{{ node_exporter_port }}"
+    - "{{ beegfs_exporter_port }}"
+    - "{{ spark_metrics_port }}"
+  become: yes

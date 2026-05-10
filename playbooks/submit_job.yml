@@ -1,0 +1,61 @@
+---
+- name: Submit pipeline via retry wrapper
+  hosts: host
+  become: yes
+  vars_files:
+    - /home/almalinux/CW2/ansible/roles/pipeline/vars/main.yml
+  tasks:
+    - name: Ensure pipeline directory exists
+      file:
+        path: /opt/pipeline
+        state: directory
+        owner: almalinux
+        group: almalinux
+        mode: '0755'
+      become: yes
+
+    - name: Create pipeline log directory
+      file:
+        path: /var/log/pipeline
+        state: directory
+        owner: almalinux
+        group: almalinux
+        mode: '0755'
+      become: yes
+
+    - name: Deploy preprocessing job
+      template:
+        src: /home/almalinux/CW2/ansible/roles/pipeline/templates/preprocess.py.j2
+        dest: /opt/pipeline/preprocess.py
+        owner: almalinux
+        group: almalinux
+        mode: '0755'
+      become: yes
+
+    - name: Deploy feature extraction job
+      template:
+        src: /home/almalinux/CW2/ansible/roles/pipeline/templates/feature_extraction.py.j2
+        dest: /opt/pipeline/feature_extraction.py
+        owner: almalinux
+        group: almalinux
+        mode: '0755'
+      become: yes
+
+    - name: Deploy pipeline runner script
+      template:
+        src: /home/almalinux/CW2/ansible/roles/pipeline/templates/run_pipeline.sh.j2
+        dest: /opt/pipeline/run_pipeline.sh
+        owner: almalinux
+        group: almalinux
+        mode: '0755'
+      become: yes
+
+    - name: Run pipeline with retry wrapper
+      shell: /opt/pipeline/run_pipeline.sh
+      become: yes
+      become_user: almalinux
+      register: pipeline_output
+
+    - name: Print pipeline output
+      debug:
+        var: pipeline_output.stdout_lines

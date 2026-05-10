@@ -1,0 +1,108 @@
+---
+- name: Create Prometheus data directory
+  file:
+    path: /var/lib/prometheus
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: yes
+
+- name: Create Prometheus config directory
+  file:
+    path: /etc/prometheus
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: yes
+
+- name: Install Prometheus via DNF
+  dnf:
+    name: golang-github-prometheus
+    state: present
+  register: prometheus_install
+  ignore_errors: yes
+  become: yes
+
+- name: Create Prometheus install directory (fallback)
+  file:
+    path: /opt/prometheus
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: prometheus_install.failed
+  become: yes
+
+- name: Download Prometheus from GitHub (fallback)
+  get_url:
+    url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}/prometheus-{{ prometheus_version }}.linux-amd64.tar.gz"
+    dest: "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+    timeout: 600
+  when: prometheus_install.failed
+  become: yes
+
+- name: Extract Prometheus (fallback)
+  unarchive:
+    src: "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+    dest: /opt/prometheus/
+    remote_src: yes
+    extra_opts: "--strip-components=1"
+  when: prometheus_install.failed
+  become: yes
+
+- name: Symlink Prometheus binary to /usr/bin (fallback)
+  file:
+    src: /opt/prometheus/prometheus
+    dest: /usr/bin/prometheus
+    state: link
+  when: prometheus_install.failed
+  become: yes
+
+- name: Symlink promtool binary to /usr/bin (fallback)
+  file:
+    src: /opt/prometheus/promtool
+    dest: /usr/bin/promtool
+    state: link
+  when: prometheus_install.failed
+  become: yes
+
+- name: Deploy Prometheus config from template
+  template:
+    src: prometheus.yml.j2
+    dest: /etc/prometheus/prometheus.yml
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart prometheus
+  become: yes
+
+- name: Create Prometheus systemd service
+  copy:
+    content: |
+      [Unit]
+      Description=Prometheus Monitoring
+      After=network.target
+
+      [Service]
+      Type=simple
+      User=root
+      WorkingDirectory=/var/lib/prometheus
+      ExecStartPre=/bin/rm -f /var/lib/prometheus/lock
+      ExecStart=/usr/bin/prometheus \
+        --config.file=/etc/prometheus/prometheus.yml \
+        --storage.tsdb.path=/var/lib/prometheus
+      Restart=always
+      RestartSec=10
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+    dest: /etc/systemd/system/prometheus.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: systemd daemon reload
+  become: yes

@@ -1,0 +1,48 @@
+---
+- name: Check if mgmtd already initialised
+  stat:
+    path: /opt/beegfs/mgmtd/originalNodeID
+  register: mgmtd_init
+
+- name: Clear incomplete mgmtd directory
+  file:
+    path: /opt/beegfs/mgmtd
+    state: absent
+  when: not mgmtd_init.stat.exists
+
+- name: Create BeeGFS management data directory
+  file:
+    path: /opt/beegfs/mgmtd
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Configure BeeGFS management daemon
+  shell: /opt/beegfs/sbin/beegfs-setup-mgmtd -p /opt/beegfs/mgmtd
+  args:
+    creates: /opt/beegfs/mgmtd/originalNodeID
+
+- name: Set management store directory in config
+  lineinfile:
+    path: /etc/beegfs/beegfs-mgmtd.conf
+    regexp: '^storeMgmtdDirectory'
+    line: 'storeMgmtdDirectory = /opt/beegfs/mgmtd'
+
+- name: Disable connection authentication in mgmtd config
+  lineinfile:
+    path: /etc/beegfs/beegfs-mgmtd.conf
+    regexp: '^connDisableAuthentication'
+    line: 'connDisableAuthentication = true'
+  become: yes
+
+- name: Enable and start BeeGFS management daemon
+  systemd:
+    name: beegfs-mgmtd
+    enabled: yes
+    state: started
+    daemon_reload: yes
+
+- name: Wait for management daemon to be ready
+  pause:
+    seconds: 2

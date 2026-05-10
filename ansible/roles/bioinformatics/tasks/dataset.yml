@@ -1,0 +1,18 @@
+---
+- name: Create BeeGFS data directory
+  file:
+    path: /mnt/beegfs/data
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Download OctMNIST dataset directly
+  get_url:
+    url: https://zenodo.org/records/10519652/files/octmnist.npz
+    dest: /mnt/beegfs/data/octmnist.npz
+    mode: '0644'
+    owner: almalinux
+    group: almalinux
+  become: yes

@@ -1,0 +1,83 @@
+---
+- name: Install MySQL and Python connectors
+  dnf:
+    name:
+      - mysql-server
+      - python3-PyMySQL
+    state: present
+  become: yes
+
+- name: Start and enable MySQL service
+  systemd:
+    name: mysqld
+    state: started
+    enabled: yes
+  become: yes
+
+- name: Set MySQL root password (fresh install)
+  mysql_user:
+    name: root
+    password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: root
+    login_password: ""
+    host: localhost
+    state: present
+  become: yes
+  ignore_errors: yes
+
+- name: Set MySQL root password (idempotent re-run)
+  mysql_user:
+    name: root
+    password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    host: localhost
+    state: present
+  become: yes
+  ignore_errors: yes
+
+- name: Remove anonymous MySQL users
+  mysql_user:
+    name: ""
+    host_all: yes
+    state: absent
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+  become: yes
+
+- name: Remove MySQL test database
+  mysql_db:
+    name: test
+    state: absent
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+  become: yes
+
+- name: Install mysql-connector-python via pip
+  pip:
+    name: mysql-connector-python
+    executable: pip3
+  become: yes
+
+- name: Ensure Spark jars directory exists
+  file:
+    path: /opt/spark/jars
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: yes
+
+- name: Download MySQL JDBC JAR
+  get_url:
+    url: "{{ jdbc_jar_url }}"
+    dest: "{{ jdbc_jar_dest }}"
+    mode: "0644"
+  become: yes
+
+- name: Include database setup
+  include_tasks: database.yml

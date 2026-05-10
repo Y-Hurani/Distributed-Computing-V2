@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+import argparse
+from pyspark.sql import SparkSession
+from scipy.ndimage import gaussian_filter, laplace
+from skimage.filters import gabor
+from skimage.feature import local_binary_pattern, graycomatrix, graycoprops
+import numpy as np
+import csv
+import os
+import json
+import socket
+import numpy as np
+from datetime import datetime
+from pyspark.sql.types import StructType, StructField, IntegerType, BinaryType
+
+
+# stuff
+JDBC_URL      = "jdbc:mysql://{{ groups['host'][0] }}:{{ db_port }}/{{ db_name }}"
+JDBC_USER     = "{{ db_user }}"
+JDBC_PASSWORD = "{{ db_password }}"
+JDBC_JAR      = "{{ jdbc_jar }}"
+
+
+# -------------------------------
+
+def extract_features(image):
+    img      = image.astype(np.float32)
+    smoothed = gaussian_filter(img, sigma=1.0)
+    laplacian    = laplace(smoothed)
+    lap_features = [float(laplacian.mean()), float(laplacian.var())]
+    gabor_features = []
+    for frequency in [0.1, 0.3]:
+        for theta in [0, 1.5708, 3.1416, 4.7124]:
+            real, _ = gabor(smoothed, frequency=frequency, theta=theta)
+            gabor_features += [float(real.mean()), float(real.var())]
+
+    lbp      = local_binary_pattern(smoothed, P=8, R=1, method='uniform')
+    lbp_hist, _ = np.histogram(lbp.ravel(), bins=10, range=(0, 10), density=True)
+    lbp_features = lbp_hist.tolist()
+
+    img_uint8 = (smoothed / smoothed.max() * 255).astype(np.uint8) if smoothed.max() > 0 else smoothed.astype(np.uint8)
+    glcm      = graycomatrix(img_uint8, distances=[1], angles=[0], levels=256, symmetric=True, normed=True)
+    glcm_features = [
+        float(graycoprops(glcm, 'contrast')[0, 0]),
+        float(graycoprops(glcm, 'dissimilarity')[0, 0]),
+        float(graycoprops(glcm, 'homogeneity')[0, 0]),
+        float(graycoprops(glcm, 'energy')[0, 0]),
+        float(graycoprops(glcm, 'correlation')[0, 0]),
+    ]
+
+    return lap_features + gabor_features + lbp_features + glcm_features
+
+
+def make_process_partition(job_id, results_path):
+    def process_partition(partition_index, rows):
+        hostname   = socket.gethostname()
+        tmp_path   = os.path.join(results_path, ".tmp_part_%05d_%s.csv" % (partition_index, hostname))
+        final_path = os.path.join(results_path, "part_%05d.csv" % partition_index)
+        if os.path.exists(final_path):
+            with open(final_path, 'r') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    yield (
+                        job_id,
+                        int(row['image_id']), int(row['aug_id']), str(row['aug_type']),
+                        int(row['partition_id']),
+                        str(row['processed_at']), int(row['feature_vector_length']),
+                    )
+            return
+
+        results = []
+        for row in rows:
+            try:
+                img_bytes = row.image_bytes
+                H         = int(row.height)
+                W         = int(row.width)
+                C         = int(row.channels)
+                img       = np.frombuffer(img_bytes, dtype=np.uint8).reshape(H, W, C)
+                grey      = img.mean(axis=-1)
+                features  = extract_features(grey)
+                record    = (
+                    job_id, int(row.image_id), int(row.aug_id), str(row.aug_type),
+                    partition_index, datetime.utcnow().isoformat(), len(features),
+                )
+            except Exception as e:
+                print("WARNING: feature extraction failed for image_id=%s: %s" % (getattr(row, 'image_id', '?'), e))
+                record = (
+                    job_id, int(row.image_id), int(row.aug_id), str(row.aug_type),
+                    partition_index, datetime.utcnow().isoformat(), 0,
+                )
+            results.append(record)
+
+        os.makedirs(results_path, exist_ok=True)
+        with open(tmp_path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['job_id', 'image_id', 'aug_id', 'aug_type',
+                             'partition_id', 'processed_at', 'feature_vector_length'])
+            writer.writerows(results)
+        os.rename(tmp_path, final_path)
+        fvl_zero = sum(1 for r in results if r[6] == 0)
+        dup_ids  = len(results) - len(set((r[1], r[2]) for r in results))
+        val = {
+            'job_id': job_id, 'partition_id': partition_index, 'hostname': hostname,
+            'timestamp': datetime.utcnow().isoformat(), 'row_count': len(results),
+            'null_features': fvl_zero, 'duplicate_image_ids': dup_ids,
+            'passed': fvl_zero == 0 and dup_ids == 0,
+        }
+        val_path = os.path.join(results_path, "validation_part_%05d.json" % partition_index)
+        with open(val_path, 'w') as vf:
+            json.dump(val, vf)
+        if not val['passed']:
+            print("WARNING: job=%d partition=%d failed validation: %s" % (job_id, partition_index, val))
+
+        # SQL
+        try:
+            import mysql.connector
+            conn = mysql.connector.connect(
+                host='{{ groups["host"][0] }}', user='{{ db_user }}',
+                password='{{ db_password }}', database='{{ db_name }}'
+            )
+            cursor = conn.cursor()
+            cursor.executemany(
+                """INSERT INTO image_results
+                   (job_id, image_id, aug_id, aug_type, partition_id, processed_at, feature_vector_length)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE processed_at=VALUES(processed_at)""",
+                results
+            )
+            conn.commit()
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            print("WARNING: MySQL write failed for job=%d partition=%d: %s" % (job_id, partition_index, e))
+
+        for record in results:
+            yield record
+
+    return process_partition
+
+
+def load_parquet(spark, input_path):
+    return spark.read.parquet(input_path)
+def load_npz(spark, input_path):
+    data = np.load(input_path, allow_pickle=False)
+
+    image_key = None
+    for key in data.files:
+        arr = data[key]
+        if arr.ndim in (3, 4) and np.issubdtype(arr.dtype, np.number):
+            image_key = key
+            break
+
+    if image_key is None:
+        raise ValueError("No valid image array found in npz — expected 3D or 4D numeric array")
+
+    images = data[image_key]
+    N = images.shape[0]
+    records = []
+    for i in range(N):
+        img = images[i]
+        if img.ndim == 2:
+            img = img[:, :, None]
+        if not img.dtype == 'uint8':
+            img = img.astype('float32')
+            if img.max() > 0:
+                img = img / img.max() * 255
+            img = img.astype('uint8')
+        H, W, C = img.shape
+        records.append((i, 0, 'original', img.tobytes(), H, W, C))
+
+    schema = StructType([
+        StructField("image_id",    IntegerType(), False),
+        StructField("aug_id",      IntegerType(), False),
+        StructField("aug_type",    __import__('pyspark.sql.types', fromlist=['StringType']).StringType(), False),
+        StructField("image_bytes", BinaryType(),  False),
+        StructField("height",      IntegerType(), False),
+        StructField("width",       IntegerType(), False),
+        StructField("channels",    IntegerType(), False),
+    ])
+
+    return spark.createDataFrame(records, schema=schema)
+
+
+def load_directory(spark, input_path):
+    import os
+    from pyspark.sql.types import StructType, StructField, IntegerType, BinaryType, StringType
+
+    VALID_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp'}
+
+    image_paths = []
+    for root, dirs, files in os.walk(input_path):
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        for fname in sorted(files):
+            if os.path.splitext(fname.lower())[1] in VALID_EXTENSIONS:
+                image_paths.append(os.path.join(root, fname))
+
+    if not image_paths:
+        raise ValueError("No valid image files found in directory: " + input_path)
+
+    total = len(image_paths)
+    num_partitions = max(1, min(total // 1000, 12))
+
+    # Send only paths to workers, workers do the reading, they're paid to do that
+    paths_rdd = spark.sparkContext.parallelize(
+        list(enumerate(image_paths)), numSlices=num_partitions
+    )
+
+    def load_image_on_worker(id_path):
+        i, path = id_path
+        try:
+            import cv2
+            img = cv2.imread(path)
+            if img is None:
+                return None
+            H, W, C = img.shape
+            return (i, 0, 'original', img.tobytes(), H, W, C)
+        except Exception as e:
+            print("WARNING: failed to load image %s: %s" % (path, e))
+            return None
+
+    records_rdd = paths_rdd.map(load_image_on_worker).filter(lambda x: x is not None)
+
+    schema = StructType([
+        StructField("image_id",    IntegerType(), False),
+        StructField("aug_id",      IntegerType(), False),
+        StructField("aug_type",    StringType(),  False),
+        StructField("image_bytes", BinaryType(),  False),
+        StructField("height",      IntegerType(), False),
+        StructField("width",       IntegerType(), False),
+        StructField("channels",    IntegerType(), False),
+    ])
+
+    return spark.createDataFrame(records_rdd, schema=schema)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--job-id',      required=True, type=int)
+    parser.add_argument('--input-path',  required=True)
+    parser.add_argument('--input-mode',  required=True,
+                        choices=['parquet', 'npz', 'directory'])
+    parser.add_argument('--output-path', required=True)
+    args = parser.parse_args()
+
+    spark = SparkSession.builder \
+        .appName("FeatureExtraction_job" + str(args.job_id)) \
+        .config("spark.jars", JDBC_JAR) \
+        .config("spark.task.maxFailures", "4") \
+        .getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+
+    print("[job=%d] Input mode: %s" % (args.job_id, args.input_mode))
+
+    if args.input_mode == 'parquet':
+        df = load_parquet(spark, args.input_path)
+    elif args.input_mode == 'npz':
+        df = load_npz(spark, args.input_path)
+    elif args.input_mode == 'directory':
+        df = load_directory(spark, args.input_path)
+    else:
+        raise ValueError("Unknown input mode: " + args.input_mode)
+
+    N = df.count()
+    print("[job=%d] Loaded %d image records" % (args.job_id, N))
+
+    num_partitions = max(1, min(N // 1000, 120))
+    print("[job=%d] Using %d partitions" % (args.job_id, num_partitions))
+
+    process_fn = make_process_partition(args.job_id, args.output_path)
+    result_rdd = df.repartition(num_partitions).rdd.mapPartitionsWithIndex(process_fn)
+    result_rdd.count()
+
+    print("[job=%d] Feature extraction complete" % args.job_id)
+    spark.stop()
+
+
+if __name__ == "__main__":
+    main()

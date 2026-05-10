@@ -1,0 +1,8 @@
+---
+- name: Submit PySpark feature extraction job
+  hosts: host
+  roles:
+    - pipeline
+  tasks:
+    - name: Include job submission tasks
+      include_tasks: roles/pipeline/tasks/submit_job.yml

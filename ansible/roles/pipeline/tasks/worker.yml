@@ -1,0 +1,21 @@
+---
+- name: Deploy pipeline scripts to workers
+  copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - src: pipeline_script.py
+      dest: /opt/pipeline/pipeline_script.py
+      mode: '0755'
+    - src: results_parser.py
+      dest: /opt/pipeline/results_parser.py
+      mode: '0644'
+
+- name: Create worker cache directory
+  file:
+    path: /opt/db_cache
+    state: directory
+    owner: almalinux
+    group: almalinux
+    mode: '0755'

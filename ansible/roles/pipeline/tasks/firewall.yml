@@ -1,0 +1,21 @@
+---
+- name: Open Spark master ports (host only)
+  firewalld:
+    port: "{{ item }}/tcp"
+    permanent: yes
+    state: enabled
+    immediate: yes
+  become: yes
+  loop:
+    - "{{ spark_master_port }}"
+    - "{{ spark_master_ui_port }}"
+  when: inventory_hostname in groups['host']
+
+- name: Open Spark worker port (workers only)
+  firewalld:
+    port: "{{ spark_worker_ui_port }}/tcp"
+    permanent: yes
+    state: enabled
+    immediate: yes
+  become: yes
+  when: inventory_hostname in groups['workers']

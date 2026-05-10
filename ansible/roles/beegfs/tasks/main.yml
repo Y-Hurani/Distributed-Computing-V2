@@ -1,0 +1,72 @@
+---
+- name: Remove old BeeGFS packages if present
+  dnf:
+    name:
+      - beegfs-client
+      - beegfs-helperd
+      - beegfs-utils
+      - beegfs-mgmtd
+      - beegfs-meta
+      - beegfs-storage
+    state: absent
+  become: yes
+  ignore_errors: yes
+
+- name: Add BeeGFS repository
+  copy:
+    dest: /etc/yum.repos.d/beegfs.repo
+    content: |
+      [beegfs]
+      name=BeeGFS
+      baseurl=https://www.beegfs.io/release/beegfs_7.4.5/dists/rhel9
+      gpgcheck=1
+      gpgkey=https://www.beegfs.io/release/beegfs_7.4.5/gpg/GPG-KEY-beegfs
+      enabled=1
+    mode: '0644'
+
+- name: Install BeeGFS management (host only)
+  dnf:
+    name: beegfs-mgmtd
+    state: present
+  when: inventory_hostname in groups['host']
+
+- name: Install BeeGFS metadata (host only)
+  dnf:
+    name: beegfs-meta
+    state: present
+  when: inventory_hostname in groups['host']
+
+- name: Install BeeGFS storage (workers only)
+  dnf:
+    name: beegfs-storage
+    state: present
+  when: inventory_hostname in groups['workers']
+
+- name: Install BeeGFS client and utils (all nodes)
+  dnf:
+    name:
+      - beegfs-client
+      - beegfs-helperd
+      - beegfs-utils
+      - kernel-devel
+      - kernel-headers
+    state: present
+
+- name: Include management setup (host only)
+  include_tasks: management.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include metadata setup (host only)
+  include_tasks: metadata.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include storage setup (workers only)
+  include_tasks: storage.yml
+  when: inventory_hostname in groups['workers']
+
+- name: Include client setup (all nodes)
+  include_tasks: client.yml
+
+- name: Include data staging (host only)
+  include_tasks: data.yml
+  when: inventory_hostname in groups['host']

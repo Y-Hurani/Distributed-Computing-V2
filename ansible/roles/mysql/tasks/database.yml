@@ -1,0 +1,235 @@
+---
+- name: Create image pipeline database
+  mysql_db:
+    name: "{{ db_name }}"
+    state: present
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+  become: yes
+
+- name: Create pipeline database user with wildcard access
+  mysql_user:
+    name: "{{ db_user }}"
+    password: "{{ db_password }}"
+    priv: "{{ db_name }}.*:ALL"
+    host: "%"
+    state: present
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+  become: yes
+
+- name: Create pipeline database user with localhost access
+  mysql_user:
+    name: "{{ db_user }}"
+    password: "{{ db_password }}"
+    priv: "{{ db_name }}.*:ALL"
+    host: "localhost"
+    state: present
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+  become: yes
+
+- name: Create jobs table
+  mysql_query:
+    query: |
+      CREATE TABLE IF NOT EXISTS jobs (
+        job_id        INT AUTO_INCREMENT PRIMARY KEY,
+        status        ENUM('queued','validating','running','complete','failed') NOT NULL DEFAULT 'queued',
+        submitted_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        started_at    DATETIME NULL,
+        completed_at  DATETIME NULL,
+        npz_path      VARCHAR(512) NOT NULL,
+        results_path  VARCHAR(512) NULL,
+        total_images  INT NULL,
+        total_rows    INT NULL,
+        error_message TEXT NULL
+      );
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+
+- name: Create image_results table
+  mysql_query:
+    query: |
+      CREATE TABLE IF NOT EXISTS image_results (
+        job_id                INT NOT NULL DEFAULT 1,
+        image_id              INT NOT NULL,
+        aug_id                INT NOT NULL DEFAULT 0,
+        aug_type              VARCHAR(20) NOT NULL DEFAULT 'original',
+        partition_id          INT NOT NULL,
+        processed_at          VARCHAR(30) NOT NULL,
+        feature_vector_length INT NOT NULL,
+        PRIMARY KEY (job_id, image_id, aug_id),
+        KEY idx_job_id (job_id)
+      );
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+
+- name: Check if label_counts column exists in jobs
+  mysql_query:
+    query: |
+      SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA='{{ db_name }}'
+        AND TABLE_NAME='jobs'
+        AND COLUMN_NAME='label_counts';
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_db: "{{ db_name }}"
+  become: yes
+  register: label_counts_col_check
+
+- name: Drop label_counts column from jobs if present
+  mysql_query:
+    query: |
+      ALTER TABLE jobs DROP COLUMN label_counts;
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+  when: label_counts_col_check.query_result[0][0]['cnt'] == 1
+
+- name: Check if label column exists in image_results
+  mysql_query:
+    query: |
+      SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA='{{ db_name }}'
+        AND TABLE_NAME='image_results'
+        AND COLUMN_NAME='label';
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_db: "{{ db_name }}"
+  become: yes
+  register: label_col_check
+
+- name: Drop label column from image_results if present
+  mysql_query:
+    query: |
+      ALTER TABLE image_results DROP COLUMN label;
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+  when: label_col_check.query_result[0][0]['cnt'] == 1
+
+- name: Check if job_id column exists in image_results
+  mysql_query:
+    query: |
+      SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA='{{ db_name }}'
+        AND TABLE_NAME='image_results'
+        AND COLUMN_NAME='job_id';
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_db: "{{ db_name }}"
+  become: yes
+  register: job_id_col_check
+
+- name: Add job_id column to image_results if missing
+  mysql_query:
+    query: |
+      ALTER TABLE image_results ADD COLUMN job_id INT NOT NULL DEFAULT 1 FIRST;
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+  when: job_id_col_check.query_result[0][0]['cnt'] == 0
+
+- name: Check if primary key on image_results includes job_id
+  mysql_query:
+    query: |
+      SELECT COUNT(*) AS cnt FROM information_schema.KEY_COLUMN_USAGE
+      WHERE TABLE_SCHEMA='{{ db_name }}'
+        AND TABLE_NAME='image_results'
+        AND CONSTRAINT_NAME='PRIMARY'
+        AND COLUMN_NAME='job_id';
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_db: "{{ db_name }}"
+  become: yes
+  register: pk_check
+
+- name: Fix primary key on image_results to include job_id
+  mysql_query:
+    query: |
+      ALTER TABLE image_results ADD PRIMARY KEY (job_id, image_id, aug_id);
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+  when: pk_check.query_result[0][0]['cnt'] == 0
+
+- name: Check if idx_job_id index exists on image_results
+  mysql_query:
+    query: |
+      SELECT COUNT(*) AS cnt FROM information_schema.STATISTICS
+      WHERE TABLE_SCHEMA='{{ db_name }}'
+        AND TABLE_NAME='image_results'
+        AND INDEX_NAME='idx_job_id';
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_db: "{{ db_name }}"
+  become: yes
+  register: idx_check
+
+- name: Add idx_job_id index on image_results if missing
+  mysql_query:
+    query: |
+      CREATE INDEX idx_job_id ON image_results (job_id);
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+  when: idx_check.query_result[0][0]['cnt'] == 0
+
+- name: Seed OctMNIST benchmark as job_id=1 if not present
+  mysql_query:
+    query: |
+      INSERT IGNORE INTO jobs (
+        job_id, status, submitted_at, completed_at,
+        npz_path, results_path, total_images, total_rows
+      ) VALUES (
+        1, 'complete', NOW(), NOW(),
+        '/mnt/beegfs/data/octmnist.npz',
+        '/mnt/beegfs/results/1',
+        97477,
+        (SELECT COUNT(*) FROM image_results WHERE job_id = 1)
+      );
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    single_transaction: yes
+    login_db: "{{ db_name }}"
+  become: yes
+
+- name: Flush MySQL privileges
+  mysql_query:
+    query: "FLUSH PRIVILEGES"
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: "{{ mysql_socket }}"
+  become: yes

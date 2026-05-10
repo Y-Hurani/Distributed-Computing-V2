@@ -1,0 +1,41 @@
+---
+- name: Deploy spark-env.sh
+  template:
+    src: spark-env.sh.j2
+    dest: "{{ spark_install_dir }}/conf/spark-env.sh"
+    owner: almalinux
+    group: almalinux
+    mode: '0755'
+  become: yes
+
+- name: Deploy spark-defaults.conf
+  template:
+    src: spark-defaults.conf.j2
+    dest: "{{ spark_install_dir }}/conf/spark-defaults.conf"
+    owner: almalinux
+    group: almalinux
+    mode: '0644'
+  become: yes
+
+- name: Deploy workers file (host only)
+  template:
+    src: workers.j2
+    dest: "{{ spark_install_dir }}/conf/workers"
+    owner: almalinux
+    group: almalinux
+    mode: '0644'
+  become: yes
+  when: inventory_hostname in groups['host']
+
+- name: Deploy Spark metrics.properties
+  copy:
+    content: |
+      *.sink.prometheusServlet.class=org.apache.spark.metrics.sink.PrometheusServlet
+      *.sink.prometheusServlet.path=/metrics/prometheus
+      master.sink.prometheusServlet.path=/metrics/master/prometheus
+      applications.sink.prometheusServlet.path=/metrics/applications/prometheus
+    dest: "{{ spark_install_dir }}/conf/metrics.properties"
+    owner: almalinux
+    group: almalinux
+    mode: '0644'
+  become: yes

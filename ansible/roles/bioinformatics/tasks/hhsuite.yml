@@ -1,0 +1,68 @@
+---
+# For the longest time, I ran into segmentation fault with HHsearch. This is to ensure worker is using the new version
+- name: Stop Celery worker
+  systemd:
+    name: celery-worker
+    state: stopped
+  become: yes
+  ignore_errors: yes
+  register: celery_stop
+
+- name: Download HHSuite 3.3.0 AVX2 binary
+  get_url:
+    url: https://github.com/soedinglab/hh-suite/releases/download/v3.3.0/hhsuite-3.3.0-AVX2-Linux.tar.gz
+    dest: /tmp/hhsuite-3.3.0-AVX2-Linux.tar.gz
+    timeout: 600
+  async: 1800
+  poll: 0
+  register: hhsuite_download
+
+- name: Wait for HHSuite download
+  async_status:
+    jid: "{{ hhsuite_download.ansible_job_id }}"
+  register: job_result
+  until: job_result.finished
+  retries: 120
+  delay: 15
+
+- name: Create temporary HHSuite extraction directory
+  file:
+    path: /tmp/hhsuite-3.3.0-temp
+    state: directory
+    mode: '0755'
+
+- name: Extract HHSuite to temporary directory
+  unarchive:
+    src: /tmp/hhsuite-3.3.0-AVX2-Linux.tar.gz
+    dest: /tmp/hhsuite-3.3.0-temp/
+    remote_src: yes
+
+- name: Move HHSuite to final location
+  shell: |
+    sudo mv /tmp/hhsuite-3.3.0-temp /opt/hhsuite
+  args:
+    creates: /opt/hhsuite/bin/hhsearch
+
+- name: Verify HHSuite installation
+  shell: /opt/hhsuite/bin/hhsearch -h
+  register: hhsuite_version
+  changed_when: false
+
+- name: Display HHSuite version
+  debug:
+    msg: "{{ hhsuite_version.stdout_lines[0] }}"
+
+- name: Add HHSuite to PATH
+  copy:
+    content: |
+      export PATH="/opt/s4pred:/opt/hhsuite/bin:/opt/hhsuite/scripts:$PATH"
+    dest: /etc/profile.d/biotools.sh
+    mode: '0644'
+
+# For the longest time, I ran into segmentation fault with HHsearch. This is to ensure worker is using the new version
+- name: Start Celery worker
+  systemd:
+    name: celery-worker
+    state: started
+  become: yes
+  when: celery_stop is not failed

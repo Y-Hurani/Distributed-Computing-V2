@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+from flask import Flask, render_template_string, request
+from api_routes import register_routes
+import logging
+from logging.handlers import RotatingFileHandler
+
+handler = RotatingFileHandler('/var/log/flask/flask.log', maxBytes=10*1024*1024, backupCount=5)
+handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s [%(module)s] %(message)s'))
+logger = logging.getLogger('pipeline_api')
+logger.setLevel(logging.INFO)
+logger.addHandler(handler)
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024  # 500MB hard limit
+app.logger.addHandler(handler)
+app.logger.setLevel(logging.INFO)
+register_routes(app)
+
+
+@app.after_request
+def log_request(response):
+    logger.info('method=%s path=%s status=%s ip=%s',
+                request.method, request.path, response.status_code, request.remote_addr)
+    return response
+
+
+# The entire HTML file (Thank you Claude)
+# Could've used a framework, but this keeps it lightweight given constraints on host
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html>
+<head>
+    <title>Image Feature Extraction Pipeline</title>
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f7fa; }
+        .container { max-width:1400px; margin:0 auto; padding:20px; }
+        header {
+            background:linear-gradient(135deg,#1a1a2e 0%,#16213e 50%,#0f3460 100%);
+            color:white; padding:30px; border-radius:10px; margin-bottom:30px;
+        }
+        header h1 { font-size:26px; margin-bottom:5px; }
+        header p { opacity:0.8; font-size:14px; }
+        .tabs { display:flex; gap:10px; margin-bottom:20px; border-bottom:2px solid #ddd; flex-wrap:wrap; }
+        .tab-button {
+            padding:14px 28px; font-size:15px; border:none; background:none;
+            cursor:pointer; color:#666; font-weight:600; position:relative;
+        }
+        .tab-button.active { color:#0f3460; }
+        .tab-button.active::after {
+            content:''; position:absolute; bottom:-2px; left:0; right:0;
+            height:3px; background:#0f3460;
+        }
+        .tab-content { display:none; background:white; padding:30px; border-radius:10px; box-shadow:0 2px 10px rgba(0,0,0,0.08); }
+        .tab-content.active { display:block; }
+        .stats-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:16px; margin-bottom:30px; }
+        .stat-box { background:linear-gradient(135deg,#1a1a2e 0%,#0f3460 100%); color:white; padding:20px; border-radius:8px; text-align:center; }
+        .stat-box.warn { background:linear-gradient(135deg,#7c2d12 0%,#b91c1c 100%); }
+        .stat-label { font-size:11px; opacity:0.75; text-transform:uppercase; letter-spacing:1px; }
+        .stat-value { font-size:28px; font-weight:bold; margin-top:8px; }
+        .stat-value.small { font-size:14px; margin-top:10px; }
+        h3 { margin-bottom:16px; color:#1a1a2e; }
+        .grid-2col { display:grid; grid-template-columns:1fr 1fr; gap:30px; margin-bottom:30px; }
+        .aug-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; margin-bottom:30px; }
+        .aug-box { background:#f8faff; border:1px solid #dde5f9; padding:12px; border-radius:8px; text-align:center; }
+        .aug-box.missing { background:#fff1f2; border-color:#fca5a5; }
+        .aug-id { font-size:10px; color:#888; text-transform:uppercase; }
+        .aug-name { font-size:13px; font-weight:600; color:#0f3460; margin-top:4px; }
+        .aug-count { font-size:18px; font-weight:bold; color:#1a1a2e; margin-top:6px; }
+        .search-form { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:20px; align-items:flex-end; }
+        .search-form > div { display:flex; flex-direction:column; gap:4px; }
+        .search-form label { font-size:12px; font-weight:600; color:#555; }
+        input, select { padding:10px 14px; font-size:14px; border:1px solid #ddd; border-radius:6px; }
+        button { padding:10px 20px; background:#0f3460; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:600; font-size:14px; }
+        button:hover { background:#16213e; }
+        button.secondary { background:#6b7280; }
+        button.secondary:hover { background:#4b5563; }
+        button.success { background:#166534; }
+        button.success:hover { background:#14532d; }
+        button.danger { background:#991b1b; }
+        table { width:100%; border-collapse:collapse; font-size:13px; }
+        th, td { padding:11px 12px; text-align:left; border-bottom:1px solid #eee; }
+        th { background:#f5f5f5; font-weight:600; color:#333; }
+        tr:hover { background:#fafbff; }
+        .badge { display:inline-block; padding:2px 8px; border-radius:12px; font-size:11px; font-weight:600; }
+        .badge-blue   { background:#e8f0fe; color:#0f3460; }
+        .badge-green  { background:#dcfce7; color:#166534; }
+        .badge-yellow { background:#fef9c3; color:#854d0e; }
+        .badge-red    { background:#fee2e2; color:#991b1b; }
+        .badge-purple { background:#f3e8ff; color:#6b21a8; }
+        .badge-gray   { background:#f3f4f6; color:#374151; }
+        .badge-orange { background:#ffedd5; color:#9a3412; }
+        .status-queued    { background:#fef9c3; color:#854d0e; }
+        .status-running   { background:#dbeafe; color:#1e40af; }
+        .status-complete  { background:#dcfce7; color:#166534; }
+        .status-failed    { background:#fee2e2; color:#991b1b; }
+        .status-validating { background:#f3e8ff; color:#6b21a8; }
+        .upload-area {
+            border:2px dashed #c7d7f9; border-radius:10px; padding:40px;
+            text-align:center; cursor:pointer; transition:all 0.2s;
+            background:#f8faff; margin-bottom:20px;
+        }
+        .upload-area:hover, .upload-area.dragover { border-color:#0f3460; background:#e8f0fe; }
+        .upload-area input[type=file] { display:none; }
+        .upload-icon { font-size:48px; margin-bottom:12px; }
+        .upload-text { font-size:16px; color:#0f3460; font-weight:600; }
+        .upload-sub { font-size:13px; color:#888; margin-top:6px; }
+        .file-selected { background:#f0f4ff; border-color:#0f3460; }
+        .progress-bar-wrap { background:#f3f4f6; border-radius:6px; height:8px; margin:10px 0; overflow:hidden; }
+        .progress-bar { background:#0f3460; height:100%; border-radius:6px; transition:width 0.3s; }
+        .job-card { border:1px solid #e5e7eb; border-radius:10px; padding:20px; margin-bottom:16px; }
+        .job-card-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+        .job-card-title { font-size:16px; font-weight:700; color:#1a1a2e; }
+        .job-meta { font-size:12px; color:#666; display:flex; gap:16px; flex-wrap:wrap; }
+        .error-box { background:#fff1f2; border:1px solid #fca5a5; border-radius:8px; padding:16px; margin-top:12px; font-size:13px; color:#991b1b; }
+        .success-box { background:#f0fdf4; border:1px solid #86efac; border-radius:8px; padding:16px; margin-top:12px; font-size:13px; color:#166534; }
+        .loading { color:#888; font-style:italic; padding:20px 0; }
+        .error-msg { color:#991b1b; background:#fee2e2; padding:12px; border-radius:6px; margin-top:10px; }
+        .null-val { color:#bbb; font-style:italic; }
+        .complete-yes { color:#166534; font-weight:600; }
+        .complete-no { color:#991b1b; font-weight:600; }
+        .image-detail-box { background:#f8faff; border:1px solid #dde5f9; border-radius:10px; padding:20px; margin-bottom:20px; }
+        .image-detail-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }
+        .missing-badge { background:#fee2e2; color:#991b1b; font-size:11px; padding:2px 6px; border-radius:4px; }
+        .ok-badge { background:#dcfce7; color:#166534; font-size:11px; padding:2px 6px; border-radius:4px; }
+        .refresh-indicator { font-size:12px; color:#888; float:right; }
+        code { background:#f3f4f6; padding:2px 6px; border-radius:4px; font-size:12px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>Distributed Image Feature Extraction Pipeline</h1>
+        <p>Spark Standalone · BeeGFS · 4 Workers · 33 Features per Image</p>
+    </header>
+    <div class="tabs">
+        <button class="tab-button active" onclick="switchTab(event,'overview')">Overview</button>
+        <button class="tab-button" onclick="switchTab(event,'submit')">Submit Job</button>
+        <button class="tab-button" onclick="switchTab(event,'jobs')">Jobs</button>
+        <button class="tab-button" onclick="switchTab(event,'results')">Results Browser</button>
+        <button class="tab-button" onclick="switchTab(event,'image-detail')">Image Detail</button>
+        <button class="tab-button" onclick="switchTab(event,'api-docs')">API Docs</button>
+    </div>
+
+    <!-- OVERVIEW -->
+    <div id="overview" class="tab-content active">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+            <h3 style="margin:0">Pipeline Overview</h3>
+            <select id="overview-job-filter" onchange="loadStats()" style="width:200px">
+                <option value="">All Jobs</option>
+            </select>
+        </div>
+        <div class="stats-grid">
+            <div class="stat-box"><div class="stat-label">Total Rows</div><div class="stat-value" id="s-total-rows">-</div></div>
+            <div class="stat-box"><div class="stat-label">Unique Images</div><div class="stat-value" id="s-total-images">-</div></div>
+            <div class="stat-box"><div class="stat-label">Partitions</div><div class="stat-value" id="s-total-partitions">-</div></div>
+            <div class="stat-box" id="s-nullbox"><div class="stat-label">Null Feature Rows</div><div class="stat-value" id="s-null-rows">-</div></div>
+            <div class="stat-box"><div class="stat-label">First Processed</div><div class="stat-value small" id="s-first">-</div></div>
+            <div class="stat-box"><div class="stat-label">Last Processed</div><div class="stat-value small" id="s-last">-</div></div>
+        </div>
+    </div>
+
+    <!-- SUBMIT JOB -->
+    <div id="submit" class="tab-content">
+        <h3>Submit New Pipeline Job</h3>
+        <p style="color:#555;font-size:14px;margin-bottom:24px">
+            Upload a dataset file for feature extraction. Accepted formats: <code>.npz</code> (NumPy array file)
+            or <code>.zip</code> (archive containing image files — jpg, jpeg, png, tiff, bmp).
+            Maximum 500MB, up to 500,000 images.
+        </p>
+
+        <div class="upload-area" id="upload-area" onclick="document.getElementById('file-input').click()">
+            <input type="file" id="file-input" accept=".npz,.zip" onchange="onFileSelected(this)">
+            <div class="upload-icon">&#128193;</div>
+            <div class="upload-text" id="upload-text">Click to select a .npz or .zip file</div>
+            <div class="upload-sub" id="upload-sub">or drag and drop here · max 500MB</div>
+        </div>
+
+        <div id="file-info" style="display:none;margin-bottom:16px;padding:12px;background:#f0f4ff;border-radius:8px;font-size:13px">
+            <strong id="file-name"></strong> — <span id="file-size"></span>
+        </div>
+
+        <button onclick="submitJob()" id="submit-btn" disabled>Submit Job</button>
+
+        <div id="submit-progress" style="display:none;margin-top:16px">
+            <div style="font-size:13px;color:#555;margin-bottom:6px" id="submit-status">Uploading...</div>
+            <div class="progress-bar-wrap"><div class="progress-bar" id="progress-bar" style="width:0%"></div></div>
+        </div>
+
+        <div id="submit-result" style="margin-top:16px"></div>
+
+        <hr style="border:none;border-top:1px solid #eee;margin:30px 0">
+        <h3>Submit via URL</h3>
+        <p style="color:#555;font-size:14px;margin-bottom:16px">
+            Provide a direct download URL to a <code>.npz</code> file. The server will download and validate it automatically.
+            The job will appear as <code>validating</code> while the download completes.
+        </p>
+        <div style="display:flex;gap:10px;align-items:flex-end">
+            <div style="flex:1">
+                <label style="font-size:12px;font-weight:600;color:#555;display:block;margin-bottom:4px">Dataset URL (.npz)</label>
+                <input type="url" id="url-input" placeholder="https://example.com/dataset.npz"
+                    style="width:100%;padding:10px 14px;font-size:14px;border:1px solid #ddd;border-radius:6px">
+            </div>
+            <button onclick="submitUrl()">Fetch and Submit</button>
+        </div>
+        <div id="url-result" style="margin-top:16px"></div>
+    </div>
+
+    <!-- JOBS -->
+    <div id="jobs" class="tab-content">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+            <h3 style="margin:0">All Jobs</h3>
+            <span class="refresh-indicator" id="jobs-refresh-indicator"></span>
+        </div>
+        <div id="jobs-container"><p class="loading">Loading...</p></div>
+    </div>
+
+    <!-- RESULTS BROWSER -->
+    <div id="results" class="tab-content">
+        <div class="search-form">
+            <div>
+                <label>Job</label>
+                <select id="f-job" style="width:160px">
+                    <option value="">All jobs</option>
+                </select>
+            </div>
+            <div>
+                <label>Image ID</label>
+                <input type="number" id="f-image-id" placeholder="e.g. 1234" style="width:120px">
+            </div>
+            <div>
+                <label>Augmentation</label>
+                <select id="f-aug" style="width:180px">
+                    <option value="">All augmentations</option>
+                    <option value="original">Original</option>
+                    <option value="hflip">Horizontal Flip</option>
+                    <option value="rot_pos15">Rotate +15</option>
+                    <option value="rot_neg15">Rotate -15</option>
+                    <option value="brightness">Brightness</option>
+                    <option value="noise">Noise</option>
+                    <option value="blur">Blur</option>
+                    <option value="sharpen">Sharpen</option>
+                    <option value="rot_pos45">Rotate +45</option>
+                    <option value="contrast">Contrast (CLAHE)</option>
+                    <option value="zoom">Zoom</option>
+                    <option value="vflip">Vertical Flip</option>
+                </select>
+            </div>
+            <div>
+                <label>Sort By</label>
+                <select id="f-sort" style="width:150px">
+                    <option value="image_id">Image ID</option>
+                    <option value="aug_id">Augmentation</option>
+                    <option value="partition_id">Partition</option>
+                    <option value="processed_at">Processed At</option>
+                </select>
+            </div>
+            <div>
+                <label>Limit</label>
+                <input type="number" id="f-limit" value="100" min="1" max="1000" style="width:80px">
+            </div>
+            <div style="align-self:flex-end">
+                <button onclick="loadResults()">Search</button>
+                <button class="secondary" onclick="clearFilters()" style="margin-left:6px">Clear</button>
+            </div>
+        </div>
+        <div id="results-count" style="font-size:13px;color:#666;margin-bottom:10px"></div>
+        <div id="results-container"><p class="loading">Enter filters and click Search.</p></div>
+    </div>
+
+    <!-- IMAGE DETAIL -->
+    <div id="image-detail" class="tab-content">
+        <div class="search-form">
+            <div>
+                <label>Job ID</label>
+                <input type="number" id="detail-job-id" value="1" style="width:100px">
+            </div>
+            <div>
+                <label>Image ID</label>
+                <input type="number" id="image-search-input" placeholder="e.g. 0" style="width:160px">
+            </div>
+            <div style="align-self:flex-end">
+                <button onclick="loadImageDetail()">Look Up</button>
+            </div>
+        </div>
+        <div id="image-detail-container"></div>
+    </div>
+
+    <!-- API DOCS -->
+    <div id="api-docs" class="tab-content">
+        <h3>API Documentation</h3>
+        <p style="font-size:13px;color:#666;margin-bottom:20px">All endpoints return JSON. Base URL: <code>http://&lt;host&gt;:5000</code></p>
+        <div id="docs-container"><p class="loading">Loading...</p></div>
+    </div>
+</div>
+
+<script>
+var AUG_COLORS = ["badge-blue","badge-green","badge-yellow","badge-purple","badge-gray",
+                  "badge-red","badge-blue","badge-green","badge-yellow","badge-purple","badge-gray","badge-red"];
+
+var _selectedFile = null;
+var _jobsRefreshTimer = null;
+
+function switchTab(event, name) {
+    document.querySelectorAll(".tab-content").forEach(function(el) { el.classList.remove("active"); });
+    document.querySelectorAll(".tab-button").forEach(function(el) { el.classList.remove("active"); });
+    document.getElementById(name).classList.add("active");
+    event.target.classList.add("active");
+    if (name === "jobs")      loadJobs();
+    if (name === "api-docs")  loadDocs();
+    if (name === "overview")  loadStats();
+}
+
+function fmtDate(s) {
+    if (!s) return "<span class=\"null-val\">—</span>";
+    return new Date(s).toLocaleString();
+}
+
+function statusBadge(s) {
+    return "<span class=\"badge status-" + s + "\">" + s + "</span>";
+}
+
+// ── Populate job dropdowns ────────────────────────────────────────────────────
+function populateJobDropdowns(jobs) {
+    var selects = ["overview-job-filter", "f-job"];
+    selects.forEach(function(id) {
+        var sel = document.getElementById(id);
+        var cur = sel.value;
+        while (sel.options.length > 1) sel.remove(1);
+        jobs.forEach(function(j) {
+            var opt = new Option("Job " + j.job_id + " — " + j.status, j.job_id);
+            sel.add(opt);
+        });
+        sel.value = cur;
+    });
+}
+
+//OVERVIEW
+function loadStats() {
+    var jobId = document.getElementById("overview-job-filter").value;
+    var url   = "/api/stats" + (jobId ? "?job_id=" + jobId : "");
+    fetch(url).then(function(r) { return r.json(); }).then(function(data) {
+        var s = data.summary;
+        document.getElementById("s-total-rows").textContent       = Number(s.total_rows||0).toLocaleString();
+        document.getElementById("s-total-images").textContent     = Number(s.total_images||0).toLocaleString();
+        document.getElementById("s-total-partitions").textContent = s.total_partitions != null ? s.total_partitions : "-";
+        document.getElementById("s-null-rows").textContent        = s.null_feature_rows != null ? s.null_feature_rows : "-";
+        document.getElementById("s-nullbox").classList.toggle("warn", s.null_feature_rows > 0);
+        document.getElementById("s-first").textContent = s.first_processed ? new Date(s.first_processed).toLocaleString() : "-";
+        document.getElementById("s-last").textContent  = s.last_processed  ? new Date(s.last_processed).toLocaleString()  : "-";
+    }).catch(function(err) { console.error("Stats error:", err); });
+}
+
+// SUBMIT JOB
+var uploadArea = document.getElementById("upload-area");
+uploadArea.addEventListener("dragover", function(e) { e.preventDefault(); uploadArea.classList.add("dragover"); });
+uploadArea.addEventListener("dragleave", function() { uploadArea.classList.remove("dragover"); });
+uploadArea.addEventListener("drop", function(e) {
+    e.preventDefault();
+    uploadArea.classList.remove("dragover");
+    var file = e.dataTransfer.files[0];
+    if (file) setFile(file);
+});
+
+function onFileSelected(input) {
+    if (input.files[0]) setFile(input.files[0]);
+}
+
+function setFile(file) {
+    var name = file.name.toLowerCase();
+    if (!name.endsWith(".npz") && !name.endsWith(".zip")) {
+        document.getElementById("submit-result").innerHTML = "<div class=\"error-box\">File must have .npz or .zip extension</div>";
+        return;
+    }
+    if (file.size > 500 * 1024 * 1024) {
+        document.getElementById("submit-result").innerHTML = "<div class=\"error-box\">File exceeds 500MB limit</div>";
+        return;
+    }
+    _selectedFile = file;
+    document.getElementById("upload-area").classList.add("file-selected");
+    document.getElementById("upload-text").textContent = file.name;
+    document.getElementById("upload-sub").textContent  = (file.size/1024/1024).toFixed(2) + " MB selected";
+    document.getElementById("file-info").style.display = "block";
+    document.getElementById("file-name").textContent   = file.name;
+    document.getElementById("file-size").textContent   = (file.size/1024/1024).toFixed(2) + " MB";
+    document.getElementById("submit-btn").disabled     = false;
+    document.getElementById("submit-result").innerHTML = "";
+}
+
+function submitJob() {
+    if (!_selectedFile) return;
+    var btn = document.getElementById("submit-btn");
+    btn.disabled = true;
+
+    document.getElementById("submit-progress").style.display = "block";
+    document.getElementById("submit-result").innerHTML = "";
+
+    var formData = new FormData();
+    formData.append("dataset", _selectedFile);
+
+    var xhr = new XMLHttpRequest();
+    xhr.upload.onprogress = function(e) {
+        if (e.lengthComputable) {
+            var pct = Math.round(e.loaded / e.total * 100);
+            document.getElementById("progress-bar").style.width = pct + "%";
+            document.getElementById("submit-status").textContent =
+                pct < 100 ? "Uploading... " + pct + "%" : "Validating dataset...";
+        }
+    };
+    xhr.onload = function() {
+        document.getElementById("submit-progress").style.display = "none";
+        btn.disabled = false;
+        var data = JSON.parse(xhr.responseText);
+        if (xhr.status === 201) {
+            document.getElementById("submit-result").innerHTML =
+                "<div class=\"success-box\">" +
+                "<strong>Job " + data.job_id + " queued successfully</strong><br>" +
+                Number(data.total_images).toLocaleString() + " images to process.<br>" +
+                "<a href=\"#\" onclick=\"switchTab({target:document.querySelectorAll('.tab-button')[2]},'jobs');return false\"" +
+                " style=\"color:#166534;font-weight:600\">View job status</a>" +
+                "</div>";
+            _selectedFile = null;
+            document.getElementById("file-input").value = "";
+            document.getElementById("upload-area").classList.remove("file-selected");
+            document.getElementById("upload-text").textContent = "Click to select a .npz or .zip file";
+            document.getElementById("upload-sub").textContent  = "or drag and drop here · max 500MB";
+            document.getElementById("file-info").style.display = "none";
+        } else {
+            document.getElementById("submit-result").innerHTML =
+                "<div class=\"error-box\">Error: " + data.error + "</div>";
+        }
+    };
+    xhr.onerror = function() {
+        document.getElementById("submit-progress").style.display = "none";
+        btn.disabled = false;
+        document.getElementById("submit-result").innerHTML =
+            "<div class=\"error-box\">Network error during upload</div>";
+    };
+    xhr.open("POST", "/api/jobs/submit");
+    xhr.send(formData);
+}
+
+// JOBS
+function loadJobs() {
+    fetch("/api/jobs").then(function(r) { return r.json(); }).then(function(jobs) {
+        populateJobDropdowns(jobs);
+        if (!jobs.length) {
+            document.getElementById("jobs-container").innerHTML = "<p style=\"color:#999\">No jobs yet.</p>";
+            return;
+        }
+
+        var hasActive = jobs.some(function(j) { return j.status === "queued" || j.status === "running"; });
+        document.getElementById("jobs-refresh-indicator").textContent =
+            hasActive ? "Auto-refreshing every 15s" : "";
+
+        if (hasActive) {
+            clearTimeout(_jobsRefreshTimer);
+            _jobsRefreshTimer = setTimeout(loadJobs, 15000);
+        }
+
+        var html = "";
+        jobs.forEach(function(j) {
+            html += "<div class=\"job-card\">" +
+                "<div class=\"job-card-header\">" +
+                "<span class=\"job-card-title\">Job #" + j.job_id + "</span>" +
+                "<span>" + statusBadge(j.status) + "</span>" +
+                "</div>" +
+                "<div class=\"job-meta\">" +
+                "<span>Submitted: " + fmtDate(j.submitted_at) + "</span>" +
+                (j.started_at   ? "<span>Started: "   + fmtDate(j.started_at)   + "</span>" : "") +
+                (j.completed_at ? "<span>Completed: " + fmtDate(j.completed_at) + "</span>" : "") +
+                (j.total_images ? "<span>Images: "    + Number(j.total_images).toLocaleString() + "</span>" : "") +
+                (j.total_rows   ? "<span>Rows: "      + Number(j.total_rows).toLocaleString()   + "</span>" : "") +
+                "</div>" +
+                (j.error_message ? "<div class=\"error-box\" style=\"margin-top:10px\">" + j.error_message + "</div>" : "") +
+                "<div style=\"margin-top:12px;display:flex;gap:8px;flex-wrap:wrap\">" +
+                (j.status === "complete" ?
+                    "<a href=\"/api/jobs/" + j.job_id + "/download\"><button class=\"success\">Download Results CSV</button></a>" +
+                    "<button onclick=\"browseJobResults(" + j.job_id + ")\">Browse Results</button>"
+                : "") +
+                "</div></div>";
+        });
+        document.getElementById("jobs-container").innerHTML = html;
+    }).catch(function(err) { console.error("Jobs error:", err); });
+}
+
+function browseJobResults(jobId) {
+    document.getElementById("f-job").value = jobId;
+    switchTab({target: document.querySelectorAll(".tab-button")[3]}, "results");
+    loadResults();
+}
+
+// RESULTS BROWSER
+function clearFilters() {
+    ["f-job", "f-aug"].forEach(function(id) { document.getElementById(id).value = ""; });
+    document.getElementById("f-image-id").value = "";
+    document.getElementById("f-sort").value = "image_id";
+    document.getElementById("f-limit").value = "100";
+    document.getElementById("results-container").innerHTML = "<p class=\"loading\">Enter filters and click Search.</p>";
+    document.getElementById("results-count").textContent = "";
+}
+
+function loadResults() {
+    var sortBy  = document.getElementById("f-sort").value;
+    var limit   = document.getElementById("f-limit").value;
+    var imageId = document.getElementById("f-image-id").value.trim();
+    var aug     = document.getElementById("f-aug").value;
+    var jobId   = document.getElementById("f-job").value;
+
+    var params = "sort_by=" + encodeURIComponent(sortBy) + "&limit=" + encodeURIComponent(limit);
+    if (imageId) params += "&image_id=" + encodeURIComponent(imageId);
+    if (aug)     params += "&aug_type=" + encodeURIComponent(aug);
+    if (jobId)   params += "&job_id="   + encodeURIComponent(jobId);
+
+    document.getElementById("results-container").innerHTML = "<p class=\"loading\">Loading...</p>";
+    fetch("/api/results?" + params).then(function(r) { return r.json(); }).then(function(rows) {
+        document.getElementById("results-count").textContent = "Showing " + rows.length + " row" + (rows.length !== 1 ? "s" : "");
+        if (!rows.length) {
+            document.getElementById("results-container").innerHTML = "<p style=\"color:#999\">No results found.</p>";
+            return;
+        }
+        var showAug = rows.some(function(r) { return r.aug_id > 0; });
+        var html = "<table><thead><tr>" +
+            "<th>Job</th><th>Image ID</th>" +
+            (showAug ? "<th>Augmentation</th>" : "") +
+            "<th>Partition</th><th>Feature Vector Length</th><th>Processed At</th>" +
+            "</tr></thead><tbody>";
+        rows.forEach(function(r) {
+            var fvlOk = r.feature_vector_length > 0;
+            html += "<tr>" +
+                "<td><span class=\"badge badge-gray\">#" + r.job_id + "</span></td>" +
+                "<td><a href=\"#\" onclick=\"lookupImage(" + r.image_id + "," + r.job_id + ");return false\"" +
+                " style=\"color:#0f3460;font-weight:600\">" + r.image_id + "</a></td>" +
+                (showAug ?
+                    "<td><span class=\"badge " + (AUG_COLORS[r.aug_id] || "badge-gray") + "\">" + r.aug_name + "</span>" +
+                    "<span style=\"font-size:11px;color:#888;margin-left:4px\">#" + r.aug_id + "</span></td>"
+                : "") +
+                "<td>" + r.partition_id + "</td>" +
+                "<td><span class=\"" + (fvlOk ? "" : "badge badge-red") + "\">" +
+                    (fvlOk ? r.feature_vector_length : "WARN " + r.feature_vector_length) + "</span></td>" +
+                "<td style=\"font-size:12px;color:#555\">" + fmtDate(r.processed_at) + "</td>" +
+                "</tr>";
+        });
+        html += "</tbody></table>";
+        document.getElementById("results-container").innerHTML = html;
+    }).catch(function(err) {
+        document.getElementById("results-container").innerHTML = "<div class=\"error-msg\">Error: " + err + "</div>";
+    });
+}
+
+// IMAGE DETAIL
+function lookupImage(id, jobId) {
+    switchTab({target: document.querySelectorAll(".tab-button")[4]}, "image-detail");
+    document.getElementById("image-search-input").value = id;
+    if (jobId) document.getElementById("detail-job-id").value = jobId;
+    loadImageDetail();
+}
+
+function loadImageDetail() {
+    var id    = document.getElementById("image-search-input").value.trim();
+    var jobId = document.getElementById("detail-job-id").value.trim() || 1;
+    if (!id) return;
+    document.getElementById("image-detail-container").innerHTML = "<p class=\"loading\">Loading...</p>";
+    fetch("/api/image/" + id + "?job_id=" + jobId).then(function(r) { return r.json(); }).then(function(data) {
+        if (data.error) {
+            document.getElementById("image-detail-container").innerHTML = "<div class=\"error-msg\">" + data.error + "</div>";
+            return;
+        }
+        var orig  = data.rows.find(function(r) { return r.aug_id === 0; }) || data.rows[0];
+        var fvlOk = orig.feature_vector_length > 0;
+
+        var html =
+            "<div class=\"image-detail-box\">" +
+            "<div class=\"image-detail-header\">" +
+            "<div><h3>Image ID: " + data.image_id + " &nbsp; <span class=\"badge badge-gray\">Job #" + data.job_id + "</span></h3></div>" +
+            "<div style=\"text-align:right;font-size:13px;color:#555\">" +
+            "Processed: " + fmtDate(orig.processed_at) + "<br>Partition: " + orig.partition_id +
+            "</div></div>" +
+            "<div style=\"display:flex;gap:30px;align-items:flex-start;flex-wrap:wrap\">" +
+            "<div>" +
+            "<div style=\"font-size:12px;font-weight:600;color:#555;margin-bottom:8px\">IMAGE PREVIEW</div>" +
+            "<canvas id=\"img-canvas\" width=\"280\" height=\"280\"" +
+            " style=\"border:1px solid #dde5f9;border-radius:6px;image-rendering:pixelated;width:280px;height:280px\"></canvas>" +            "</div>" +
+            "<div style=\"flex:1;min-width:200px\">" +
+            "<div style=\"font-size:12px;font-weight:600;color:#555;margin-bottom:12px\">EXTRACTED FEATURES</div>" +
+            "<table style=\"font-size:13px;width:100%\">" +
+            "<thead><tr><th>Feature Group</th><th>Count</th><th>Status</th></tr></thead><tbody>" +
+            "<tr><td>Laplacian (edge)</td><td>2</td><td><span class=\"" + (fvlOk ? "ok-badge" : "missing-badge") + "\">" + (fvlOk ? "extracted" : "failed") + "</span></td></tr>" +
+            "<tr><td>Gabor filter bank</td><td>16</td><td><span class=\"" + (fvlOk ? "ok-badge" : "missing-badge") + "\">" + (fvlOk ? "extracted" : "failed") + "</span></td></tr>" +
+            "<tr><td>Local Binary Pattern</td><td>10</td><td><span class=\"" + (fvlOk ? "ok-badge" : "missing-badge") + "\">" + (fvlOk ? "extracted" : "failed") + "</span></td></tr>" +
+            "<tr><td>GLCM texture</td><td>5</td><td><span class=\"" + (fvlOk ? "ok-badge" : "missing-badge") + "\">" + (fvlOk ? "extracted" : "failed") + "</span></td></tr>" +
+            "<tr style=\"font-weight:600;border-top:2px solid #eee\"><td>Total</td><td>" + (orig.feature_vector_length || 0) + " / 33</td>" +
+            "<td><span class=\"" + (fvlOk ? "ok-badge" : "missing-badge") + "\">" + (fvlOk ? "complete" : "incomplete") + "</span></td></tr>" +
+            "</tbody></table>" +
+            "</div></div></div>";
+
+        document.getElementById("image-detail-container").innerHTML = html;
+
+        var pixelUrl = "/api/image/" + data.image_id + "/pixels?job_id=" + data.job_id;
+        fetch(pixelUrl)
+            .then(function(r) { return r.json(); })
+            .then(function(px) {
+                if (!px.pixels) return;
+                var pixels  = px.pixels;
+                var W = px.width  || 28;
+                var H = px.height || 28;
+                var offscreen = document.createElement("canvas");
+                offscreen.width  = W;
+                offscreen.height = H;
+                var octx    = offscreen.getContext("2d");
+                var imgData = octx.createImageData(W, H);
+                for (var i = 0; i < pixels.length; i++) {
+                    var v = pixels[i];
+                    imgData.data[i*4]   = v;
+                    imgData.data[i*4+1] = v;
+                    imgData.data[i*4+2] = v;
+                    imgData.data[i*4+3] = 255;
+                }
+                octx.putImageData(imgData, 0, 0);
+                var canvas  = document.getElementById("img-canvas");
+                canvas.width  = 280;
+                canvas.height = 280;
+                var ctx = canvas.getContext("2d");
+                ctx.imageSmoothingEnabled = false;
+                ctx.drawImage(offscreen, 0, 0, W, H, 0, 0, 280, 280);
+            })
+            .catch(function() {
+                var canvas = document.getElementById("img-canvas");
+                if (!canvas) return;
+                var ctx = canvas.getContext("2d");
+                ctx.fillStyle = "#f0f4ff";
+                ctx.fillRect(0, 0, 224, 224);
+                ctx.fillStyle = "#888";
+                ctx.font = "13px sans-serif";
+                ctx.textAlign = "center";
+                ctx.fillText("Image not available", 112, 112);
+            });
+    }).catch(function(err) {
+        document.getElementById("image-detail-container").innerHTML = "<div class=\"error-msg\">Error: " + err + "</div>";
+    });
+}
+
+// API Docs
+function loadDocs() {
+    fetch("/api/docs").then(function(r) { return r.json(); }).then(function(data) {
+        var html = "<p style=\"margin-bottom:20px;color:#555\">" + data.description + "</p>";
+        Object.entries(data.endpoints).forEach(function(entry) {
+            var endpoint = entry[0];
+            var info     = entry[1];
+            html += "<div style=\"background:#f8faff;border:1px solid #dde5f9;border-radius:8px;padding:16px;margin-bottom:12px\">" +
+                "<code style=\"font-size:14px;font-weight:700;color:#0f3460\">" + endpoint + "</code>" +
+                "<p style=\"margin-top:8px;color:#444;font-size:13px\">" + info.description + "</p>";
+            if (info.params) {
+                html += "<table style=\"margin-top:12px;font-size:12px\"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>";
+                Object.entries(info.params).forEach(function(pe) {
+                    html += "<tr><td><code>" + pe[0] + "</code></td><td>" + pe[1] + "</td></tr>";
+                });
+                html += "</tbody></table>";
+            }
+            if (info.body)    html += "<p style=\"margin-top:8px;font-size:12px;color:#666\"><strong>Body:</strong> " + info.body + "</p>";
+            if (info.returns) html += "<p style=\"margin-top:8px;font-size:12px;color:#666\"><strong>Returns:</strong> " + info.returns + "</p>";
+            html += "</div>";
+        });
+        document.getElementById("docs-container").innerHTML = html;
+    });
+}
+
+// SUBMIT URL
+function submitUrl() {
+    var url = document.getElementById("url-input").value.trim();
+    if (!url) return;
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+        document.getElementById("url-result").innerHTML = "<div class=\"error-box\">URL must start with http:// or https://</div>";
+        return;
+    }
+    if (!url.endsWith(".npz") && !url.endsWith(".zip")) {
+        document.getElementById("url-result").innerHTML = "<div class=\"error-box\">URL must point to a .npz or .zip file</div>";
+        return;
+    }
+    document.getElementById("url-result").innerHTML = "<div class=\"loading\">Submitting...</div>";
+    fetch("/api/jobs/submit-url", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({url: url})
+    }).then(function(r) { return r.json(); }).then(function(data) {
+        if (data.job_id) {
+            document.getElementById("url-result").innerHTML =
+                "<div class=\"success-box\">" +
+                "<strong>Job " + data.job_id + " created</strong><br>" +
+                data.message + "<br>" +
+                "<a href=\"#\" onclick=\"switchTab({target:document.querySelectorAll('.tab-button')[2]},'jobs');return false\"" +
+                " style=\"color:#166534;font-weight:600\">View job status</a>" +
+                "</div>";
+            document.getElementById("url-input").value = "";
+        } else {
+            document.getElementById("url-result").innerHTML = "<div class=\"error-box\">Error: " + data.error + "</div>";
+        }
+    }).catch(function(err) {
+        document.getElementById("url-result").innerHTML = "<div class=\"error-box\">Network error: " + err + "</div>";
+    });
+}
+
+// Boot
+fetch("/api/jobs").then(function(r) { return r.json(); }).then(function(jobs) {
+    populateJobDropdowns(jobs);
+    loadStats();
+}).catch(function() { loadStats(); });
+</script>
+</body>
+</html>"""
+
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+
+if __name__ == '__main__':
+    logger.info("Pipeline API starting on port {{ flask_port }}")
+    app.run(host='0.0.0.0', port={{ flask_port }}, debug=False)

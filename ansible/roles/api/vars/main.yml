@@ -1,0 +1,9 @@
+---
+flask_port: 5000
+db_user: pipeline_user
+db_password: "{{ vault_db_password }}"
+db_name: image_pipeline
+db_host: localhost
+db_port: 3306
+api_dir: /opt/api
+log_dir: /var/log/flask

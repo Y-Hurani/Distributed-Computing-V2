@@ -1,0 +1,10 @@
+---
+prometheus_version: "2.48.0"
+grafana_version: "10.2.2"
+node_exporter_version: "1.7.0"
+prometheus_port: 9090
+grafana_port: 3000
+node_exporter_port: 9100
+spark_metrics_port: 4040
+beegfs_exporter_port: 9901
+loki_port: 3100

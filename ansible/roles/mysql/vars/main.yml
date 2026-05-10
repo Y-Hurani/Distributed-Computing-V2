@@ -1,0 +1,14 @@
+---
+mysql_port: 3306
+mysql_socket: /var/lib/mysql/mysql.sock
+
+db_name: image_pipeline
+db_user: pipeline_user
+db_password: "{{ vault_db_password }}"
+
+mysql_root_password: "{{ vault_mysql_root_password }}"
+
+jdbc_jar_version: "8.0.33"
+jdbc_jar_filename: "mysql-connector-j-{{ jdbc_jar_version }}.jar"
+jdbc_jar_url: "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/{{ jdbc_jar_version }}/mysql-connector-j-{{ jdbc_jar_version }}.jar"
+jdbc_jar_dest: "/opt/spark/jars/{{ jdbc_jar_filename }}"

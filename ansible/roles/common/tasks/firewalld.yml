@@ -1,0 +1,133 @@
+---
+- name: Install python3-firewall for Ansible firewall module
+  dnf:
+    name: python3-firewall
+    state: present
+
+- name: Ensure firewalld is installed
+  dnf:
+    name: firewalld
+    state: present
+
+- name: Enable and start firewalld
+  systemd:
+    name: firewalld
+    state: started
+    enabled: yes
+
+- name: Open Spark Master UI port
+  firewalld:
+    port: 8080/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open Spark Master service port
+  firewalld:
+    port: 7077/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open Spark Worker UI port
+  firewalld:
+    port: 8081/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open Spark application UI port range
+  firewalld:
+    port: 4040-4050/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS Management port
+  firewalld:
+    port: 8008/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS Metadata port
+  firewalld:
+    port: 8005/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS Storage port
+  firewalld:
+    port: 8003/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS client port
+  firewalld:
+    port: 8004/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS Management port UDP
+  firewalld:
+    port: 8008/udp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS Metadata port UDP
+  firewalld:
+    port: 8005/udp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS Storage port UDP
+  firewalld:
+    port: 8003/udp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open MySQL port
+  firewalld:
+    port: 3306/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open Node Exporter port
+  firewalld:
+    port: 9100/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open Spark driver ephemeral port range
+  firewalld:
+    port: 32768-60999/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+
+- name: Open BeeGFS client port UDP
+  firewalld:
+    port: 8004/udp
+    permanent: yes
+    state: enabled
+    immediate: yes
+- name: Open BeeGFS exporter port
+  firewalld:
+    port: 9901/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes
+- name: Open Flask API port
+  firewalld:
+    port: 5000/tcp
+    permanent: yes
+    state: enabled
+    immediate: yes

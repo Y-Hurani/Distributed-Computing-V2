@@ -1,0 +1,69 @@
+{% raw %}
+#!/usr/bin/env python3
+import os
+import sys
+import argparse
+import numpy as np
+from PIL import Image
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--input-path',  required=True)
+    parser.add_argument('--output-path', required=True)
+    parser.add_argument('--job-id',      required=True, type=int)
+    args = parser.parse_args()
+
+    print(f"[job={args.job_id}] Serializing images from {args.input_path}")
+
+    extensions = {'.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp'}
+    image_files = []
+    for root, _, files in os.walk(args.input_path):
+        for fname in files:
+            if os.path.splitext(fname)[1].lower() in extensions:
+                image_files.append(os.path.join(root, fname))
+
+    image_files.sort()
+    total = len(image_files)
+    print(f"[job={args.job_id}] Found {total} images")
+
+    if total == 0:
+        print("ERROR: No images found", file=sys.stderr)
+        sys.exit(1)
+
+    def load_image(path):
+        try:
+            img = Image.open(path).convert('L')
+            return np.array(img, dtype=np.uint8)
+        except Exception as e:
+            print(f"WARNING: Failed to load {path}: {e}", file=sys.stderr)
+            return None
+
+    images = [None] * total
+    failed = 0
+    completed = 0
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        futures = {executor.submit(load_image, path): i for i, path in enumerate(image_files)}
+        for future in as_completed(futures):
+            i = futures[future]
+            result = future.result()
+            if result is not None:
+                images[i] = result
+            else:
+                failed += 1
+            completed += 1
+            if completed % 5000 == 0:
+                print(f"[job={args.job_id}] Loaded {completed}/{total} images...")
+
+    images = [img for img in images if img is not None]
+    print(f"[job={args.job_id}] Loaded {len(images)} images ({failed} failed)")
+
+    arr = np.array(images, dtype=np.uint8)
+    os.makedirs(os.path.dirname(args.output_path), exist_ok=True)
+    np.savez(args.output_path, images=arr)
+    print(f"[job={args.job_id}] Saved NPZ to {args.output_path} — shape {arr.shape}")
+
+if __name__ == '__main__':
+    main()
+{% endraw %}

@@ -1,0 +1,83 @@
+---
+- name: Create exporters directory
+  file:
+    path: /opt/exporters
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: yes
+
+- name: Include Prometheus setup (host only)
+  include_tasks: prometheus.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include Node Exporter setup (host only)
+  include_tasks: node_exporter.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include Node Exporter on workers
+  include_tasks: node_exporter_worker.yml
+  when: inventory_hostname in groups['workers']
+
+- name: Include BeeGFS exporter setup (all nodes)
+  include_tasks: beegfs_exporter.yml
+
+- name: Include Grafana setup (host only)
+  include_tasks: grafana.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include Grafana provisioning (host only)
+  include_tasks: provision.yml
+  when: inventory_hostname in groups['host']
+
+- name: Include firewall setup (host only)
+  include_tasks: firewall.yml
+  when: inventory_hostname in groups['host']
+
+- name: Reload systemd daemon
+  systemd:
+    daemon_reload: yes
+  become: yes
+
+- name: Start host monitoring services
+  systemd:
+    name: "{{ item }}"
+    enabled: yes
+    state: started
+  loop:
+    - prometheus
+    - prometheus-node-exporter
+    - beegfs-exporter
+  when: inventory_hostname in groups['host']
+  become: yes
+
+- name: Start worker monitoring services
+  systemd:
+    name: "{{ item }}"
+    enabled: yes
+    state: started
+  loop:
+    - prometheus-node-exporter
+    - beegfs-exporter
+  when: inventory_hostname in groups['workers']
+  become: yes
+
+- name: Wait for host services to be ready
+  wait_for:
+    port: "{{ item }}"
+    delay: 2
+    timeout: 30
+  loop:
+    - "{{ prometheus_port }}"
+    - "{{ grafana_port }}"
+  when: inventory_hostname in groups['host']
+
+- name: Display monitoring stack info
+  debug:
+    msg:
+      - "Monitoring stack deployed."
+      - "Prometheus: ssh -J condenser -i ~/.ssh/ansible-key -L 9090:localhost:9090 almalinux@10.134.12.52 → http://localhost:9090"
+      - "Grafana:    ssh -J condenser -i ~/.ssh/ansible-key -L 3000:localhost:3000 almalinux@10.134.12.52 → http://localhost:3000"
+      - "Login: admin / admin (change on first login)"
+  when: inventory_hostname in groups['host']

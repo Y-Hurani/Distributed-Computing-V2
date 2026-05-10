@@ -1,0 +1,140 @@
+- name: Upgrade kernel to match available kernel-devel
+  dnf:
+    name:
+      - kernel
+      - kernel-devel
+      - kernel-headers
+    state: latest
+  become: yes
+
+- name: Check if reboot is needed
+  shell: |
+    INSTALLED=$(rpm -q --last kernel | head -1 | awk '{print $1}' | sed 's/kernel-//')
+    RUNNING=$(uname -r)
+    if [ "$INSTALLED" = "$RUNNING" ]; then echo "no"; else echo "yes"; fi
+  register: reboot_needed
+  become: yes
+
+- name: Reboot to load new kernel
+  reboot:
+    reboot_timeout: 1200
+    connect_timeout: 60
+    pre_reboot_delay: 5
+    post_reboot_delay: 60
+  become: yes
+  when: reboot_needed.stdout == "yes"
+
+- name: Verify kernel-devel matches running kernel
+  shell: ls /usr/src/kernels/$(uname -r)
+  become: yes
+  ignore_errors: yes
+
+- name: Disable SELinux
+  selinux:
+    state: disabled
+  become: yes
+
+- name: Set management host in client config
+  lineinfile:
+    path: /etc/beegfs/beegfs-client.conf
+    regexp: '^sysMgmtdHost'
+    line: 'sysMgmtdHost = {{ hostvars[groups["host"][0]]["ip"][0] }}'
+
+- name: Disable connection authentication in client config
+  lineinfile:
+    path: /etc/beegfs/beegfs-client.conf
+    regexp: '^connDisableAuthentication'
+    line: 'connDisableAuthentication = true'
+  become: yes
+
+- name: Set BeeGFS mount point
+  lineinfile:
+    path: /etc/beegfs/beegfs-mounts.conf
+    regexp: '^/mnt/beegfs'
+    line: '/mnt/beegfs /etc/beegfs/beegfs-client.conf'
+    create: yes
+
+- name: Create BeeGFS mount point
+  file:
+    path: /mnt/beegfs
+    state: directory
+    mode: '0755'
+
+- name: Disable connection authentication in helperd config
+  lineinfile:
+    path: /etc/beegfs/beegfs-helperd.conf
+    regexp: '^connDisableAuthentication'
+    line: 'connDisableAuthentication = true'
+  become: yes
+
+- name: Enable and start BeeGFS helperd
+  systemd:
+    name: beegfs-helperd
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  become: yes
+
+- name: Wait for helperd to be ready
+  wait_for:
+    port: 8006
+    host: 127.0.0.1
+    delay: 2
+    timeout: 30
+
+- name: Enable BeeGFS client
+  systemd:
+    name: beegfs-client
+    enabled: yes
+    daemon_reload: yes
+  become: yes
+
+- name: Start BeeGFS client with retries
+  shell: systemctl restart beegfs-client
+  become: yes
+  register: beegfs_client_start
+  retries: 5
+  delay: 15
+  until: beegfs_client_start.rc == 0
+
+- name: Wait for BeeGFS mount to be available
+  wait_for:
+    path: /mnt/beegfs
+    state: present
+    timeout: 120
+
+- name: Create Spark logs directory on BeeGFS
+  file:
+    path: /mnt/beegfs/spark-logs
+    state: directory
+    mode: '0777'
+    owner: almalinux
+    group: almalinux
+  become: yes
+
+- name: Create Spark work directory on BeeGFS
+  file:
+    path: /mnt/beegfs/spark-work
+    state: directory
+    mode: '0777'
+    owner: almalinux
+    group: almalinux
+  become: yes
+
+- name: Create Spark results directory on BeeGFS
+  file:
+    path: /mnt/beegfs/results
+    state: directory
+    mode: '0777'
+    owner: almalinux
+    group: almalinux
+  become: yes
+
+- name: Create Spark data directory on BeeGFS
+  file:
+    path: /mnt/beegfs/data
+    state: directory
+    mode: '0777'
+    owner: almalinux
+    group: almalinux
+  become: yes
